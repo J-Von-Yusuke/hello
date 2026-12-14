@@ -1,0 +1,372 @@
+# 別の Ubuntu へ反映する手順
+
+CacheLib **v20240621**(commit `c5c0d9b`)用のパッチです。`main` には当たりません。
+
+## 1. 新しく入れる場合
+
+```bash
+scp -r deploy/ user@host:~/cachelib-ru-deploy
+ssh user@host
+cd ~/cachelib-ru-deploy && chmod +x install.sh && ./install.sh ~/cachelib-ru
+```
+
+clone → submodule(全履歴)→ パッチ適用 → `contrib/build.sh -j -T`(依存込み 30〜90 分)。
+
+## 2. 既に v20240621 をビルド済みの場合
+
+```bash
+./install.sh --existing /path/to/CacheLib
+```
+
+パッチを当てて `cachebench` だけを再ビルドします(数分)。既に当たっていれば何もしません。HEAD が `c5c0d9b` でなければ止まります。
+
+パッチは次の 3 本で、この順に当たります(2b、2c)。
+
+| パッチ | 内容 |
+|---|---|
+| `cachelib-v20240621-ru-stats-ruogc.patch` | 本体(ru-stats に ru-otsu-ghost-cb-adm を足したもの。SR の二重回収の修正も入っています) |
+| `cachelib-v20240621-fix-otsu-replay.patch` | piecewise- / block-replay の修正と、追加カウンタ(2b) |
+| `cachelib-v20240621-proposed-config.patch` | 提案手法の設定を JSON の入れ子で書く(2c)、篩の既定を `fill=0` に |
+
+**古い版が入っていても、手で外す必要はありません。** `install.sh` が、次を `git apply -R` で自動的に外してから当て直します。
+
+- 旧パッチ `cachelib-v20240621-ru-stats.patch`
+- 前回の `install.sh` が当てた版(この checkout の `.git/ruogc-applied/` に写しが残っています)。パッチの中身を更新して `install.sh` をもう一度実行しても、そのまま使えます
+- 既に BigHash / SFIFO の Appendix パッチが入っていれば、一度外して、更新後にまた当てます(当たらなければ警告します)
+
+一部だけ当たっている木(本体だけ、本体 + 修正だけ)には、足りない分だけを当てます。その木に自分で入れた変更があって、パッチが当たらないときは止まります。その変更を捨てて構わないなら `--force` を付けてください(`cachelib/` と `contrib/` の変更を捨てます。捨てるファイルは先に表示します)。パッチをすべて外して元(`c5c0d9b`)に戻すには:
+
+```bash
+./install.sh --revert /path/to/CacheLib      # 戻したあと、cachebench を作り直す
+```
+
+## 2b. Replay 修正パッチ(`piecewise-replay` / `block-replay` を使うとき必須)
+
+`cachelib-v20240621-fix-otsu-replay.patch`(6 ファイル、約 9 KB)。本体パッチの上に当てます。**`install.sh` が自動で当てます**(`--existing` でも同じ)。BigHash / SFIFO パッチの前でも後でも当たります。
+
+`install.sh` を使わず手で当てるときは、本体パッチの後にこれを当てて、cachebench を作り直してください。
+
+```bash
+git -C /path/to/CacheLib apply ~/cachelib-ru-deploy/cachelib-v20240621-fix-otsu-replay.patch
+```
+
+- **何が直るか**: `piecewise-replay` と `block-replay` は、GET が miss すると同じ要求番号のまま SET を出します。この SET の `isRep`(「この要素はオブジェクトの代表」)が false になるため、NVM に入った要素が全部「代表ではない」扱いになり、Otsu に admit が 1 件も届かず、τ が **いつまでも -1.0 のまま**でした(書込量は関係ありません)。最初のピース(または単一ピース)の SET も代表にし、`origSize` にピース分割前のオブジェクトサイズを入れます。`oracle-general-replay`、`replay`(KV)、`workload` は元から正しく、変わりません。
+- **足すカウンタ**: `navy_bc_gs`、`navy_bc_ff_mean`(ghost_gradient のとき)、`navy_bc_otsu_{admits,recalcs,nosplits,adm_bins,req_bins,adm_bytes,req_bytes}`。τ が -1 のままのときは、`admits` が 0 なら admit が届いていない、`recalcs` が 0 なら admit が recalc(既定 100000)に足りない、`nosplits` が `recalcs` と同じなら分割する価値がない(サイズ階級が 1 つなど)、と読み分けられます。
+
+## 2c. 提案手法の設定(`cache_config` の `"proposed"`)
+
+`cachelib-v20240621-proposed-config.patch`(3 ファイル、約 10 KB)で、提案手法の設定を、役割ごとにまとめた JSON として書けます。これまでの `"k=v/k=v"` の文字列(`navyOtsuParams` など)は書かなくて済みます。値は数値・真偽値・文字列のままで、記入例は `proposed.example.json` です。
+
+```json
+"cache_config": {
+  "proposed": {
+    "superRegion": { "sizeMB": 1024, "clean": 2, "adopt": true },
+    "classifier":  { "type": "otsu", "bins": 1, "recalc": 100000, "hold": 4, "band": 2 },
+    "capacity":    { "policy": "ghost_gradient", "step": 0.02, "w": 0, "ghostFrac": 0.05 },
+    "reinsertion": { "placement": "pi", "cb": { "lambda": 0, "base": "marg" } }
+  }
+}
+```
+
+**オプション**(書かなければ使いません): `"admission": { "min": 1, "ghost": 1, "fill": 0 }`(DRAM の篩)、`"bigHash": { "mode": "sr", "w": 0, "cb": true }`(BigHash。`navyBigHashSizePct > 0` が要ります)。
+
+| グループ | 役割 | 書けるキー(展開先) |
+|---|---|---|
+| `superRegion` | SR(= RU)の大きさと回収 | `sizeMB`(navySuperRegionSizeMB)、`clean`(navyCleanSuperRegions。回収が常に空けておく SR の数。既定 1)、`adopt`(navyAdoptSR)、`ruhUpdate`(navyRuhUpdate)、`trimOnReclaim`(navyTrimOnReclaim)、`fromDevice`(navySuperRegionFromDevice) |
+| `classifier` | サイズ分類 | `type`(navyPlacementClassifier。`otsu`)。ほかのキーは Otsu のパラメータ(navyOtsuParams): `bins` `recalc` `hold` `band` `no_split_pct` `minsmall` |
+| `capacity` | クラスごとの容量配分 | `policy`(navyCapacityPolicy。`ghost_gradient` / `static`)、`floors`(navyPlacementCapacityFloors)、`ghostFrac`(navyGhostFrac)。ほかのキーは ghost_gradient のパラメータ(navyCapacityParams): `fc` `ff` `step` `ffmax` `w` `move` `win` |
+| `reinsertion` | 再挿入 | `placement`(navyReinsertPlacement。`original` / `pi` / `ii` / `ii_per_hint`)、`cb`(navyReinsertionCb。`true` か、`lambda` `eps` `min` `max_frac` `decay` `max_size` `seed` `gfrac` `base` のオブジェクト) |
+| `admission` | DRAM の篩(**オプション**。書かなければ使いません) | `min`(既定 1)、`ghost`(既定 **1** = そのエンジン(BlockCache / BigHash)の容量と同じバイト数だけ、断った物を覚える)、`fill`(既定 0)、`gens` `items`(nvmAdmissionDram)。`bigHash`(nvmAdmissionDramBigHash)に BigHash 用の `{ "gens": 4 }` など。BigHash 用を書かなければ、BlockCache と同じ値(Bloom は 4 世代)になります |
+| `bigHash` | BigHash(Appendix) | `mode`(navyBigHashMode。`sr` のときのパラメータ `ff` `step` `w` `lambda` `hmin` `items` などは、この中に並べます)、`cb`(navyBigHashCb。`true` か `{ "items": N }`) |
+
+- **書いたグループだけが有効になり、書かなければ無効**です。無効 = これまでの CacheLib と同じ動きです。グループは中身が空でも(`"admission": {}`)有効になり、書かなかったキーは既定値になります(`classifier` は `otsu`、`capacity` は `ghost_gradient`、`reinsertion` は再挿入の cb が on(`"cb": false` で off)、`admission` は篩が on)。`superRegion` と `bigHash` は設定を渡すだけで、空では何も起きません(SR は `sizeMB` が要ります)。
+- **組み合わせの決まり**: `classifier`、`capacity`、`reinsertion`、`admission` は、どれを欠いても動きます(4 つの全 16 通りを実行して確認済み)。ただし **`capacity`(`ghost_gradient`)は `classifier` が必要**です(クラスが 1 つでは、容量を配る相手がいません。`navyPlacementSizeThresholds` の静的な分類がある場合は書かなくても構いません)。**`bigHash` と `admission.bigHash` は `navyBigHashSizePct > 0` が必要**です(BigHash のキャッシュ領域が 0 だと何も起きないため)。どちらも、守っていないと起動時にエラーで止まります。`proposed` 自体を書かなければ、提案手法はすべて無効です。
+- 従来のフラットなキー(`navyOtsuParams` など)も、そのまま使えます。**同じ設定を両方に書くとエラー**です(どちらが効くか分からなくなるため)。
+- 書き間違いは起動時にエラーになります。グループ名、`superRegion` / `reinsertion` のキー名、k=v のパラメータ名のどれでも同じです。
+- 展開した結果は、cachebench の起動時に 1 行(`proposed config expanded to: ...`)出ます。
+- **篩(`admission`)の `fill` の既定は 0 です**(以前は 1)。`fill=1` は、そのエンジンがまだ一度も追い出していない間は、DRAM で当たっていない物も全部入れる設定です。`fill=0` だと、立ち上がりでも「DRAM で `min` 回以上当たった物」と「ghost にある物」しか入りません。書込みは減りますが、満たすまでの時間は延びます。`fill=1` にしたいときは明示してください。
+- `verify_prop.sh` は、`--otsu` などの文字列から、この入れ子形式の config を作ります(`-b` の JSON にある `proposed` や、同じ設定のフラットなキーは、このスクリプトのオプションで置き換え、`note:` を出します)。`--admission`(DRAM の篩)は任意で、**付けなければ使いません**(`--admission on` で全部既定値の篩、`--admission min=1/ghost=1/fill=0` のように値も書けます)。
+
+## 3. 動作確認(メモリ上のデバイス。SSD に負荷をかけない)
+
+```bash
+export LD_LIBRARY_PATH=~/cachelib-ru/opt/cachelib/lib:~/cachelib-ru/opt/cachelib/lib64
+~/cachelib-ru/build-cachelib/cachebench/cachebench \
+  --json_test_config sample_ru.json --stop_ops 2000000 \
+  --progress_ops 1000000 --progress_ops_stats_file /tmp/op.log
+```
+
+`sample_ru.json` は `/dev/shm/navy.dev` を使います。実 SSD で測るときは `nvmCachePaths` を書き換えてください。
+
+## 3b. 機能がすべて動くかの確認(`verify.sh`)
+
+ケースごとに cachebench を 1 回ずつ走らせます。デバイスに STOP バイト書いたら止め、各機能が動いた証拠になるカウンタ(SR reclaim、PID、RUH Update、Trim、Nemo など)を PASS / FAIL で判定します。統計は 3 軸で出ます(`bytes.log` / `ops.log` / `time.log`)。
+- 統計ファイル(`bytes.log` / `ops.log` / `time.log`)は、既定では全行を残します。`SLIM_STATS=1` を付けて実行したときだけ、判定と集計のあとで小さくします(`slim_stats`、fdp_lib.sh)。そのときは WARMUP / STOP / FINAL の各ブロックは全行を残し、途中のブロックは曲線に使う行だけを残します(ヒット率、NVM の Get / Put と書込量、NAND バイト、レイテンシ p50 / p99、SR 回収、再挿入、受け入れ判定)。160GB の実行で `bytes.log` が 2.5 MB から 0.31 MB(約 1/8)になります。削った行は元に戻せません。verify_prop.sh と kvsweep.sh も同様です。
+
+```bash
+# 実 NVMe: NVM 15GiB、30GB 書いたら停止、15GiB でウォームアップ(既定値)
+sudo ./verify.sh -L ~/cachelib-ru -d /dev/nvme0n1
+
+# FDP SSD を実際に使う / 自分の oracleGeneral トレース / CacheLib 付属の workload
+sudo ./verify.sh -d /dev/nvme0n1 --fdp on
+sudo ./verify.sh -d /dev/nvme0n1 -T /data/trace.oracleGeneral.zst --repeat-trace
+sudo ./verify.sh -d /dev/nvme0n1 -W cachelib:ssd_perf/kvcache_l2_wc   # 一覧: --list-workloads
+
+# SSD を使わずに、メモリ上で短く確認
+./verify.sh -d /dev/shm/navy.dev -c 2GiB -m 256MiB -s 3GB -w 1GiB --sim-ru 64MiB
+```
+
+| ケース | 中身 | 主な判定 |
+|---|---|---|
+| base | 元の CacheLib(比較の基準) | 正常終了、3 軸のログ |
+| sr | PID ごとの SR、サイズで PID、II 再挿入、LRU | `sr_reclaims`、2 つ以上の PID、`ruh_updates` |
+| sfifo | sr + SFIFO + II のヒット段 + 容量下限 | SFIFO+下限の選択器が有効 |
+| noruh | sr で RUH Update off | `ruh_updates = 0` |
+| trim | sr で Trim on | `device_trims > 0` |
+| log / nemo | sr + BigHash log / Nemo | `log_ru_evictions` / `nemo_flushes` |
+
+- 書き込みの総量は「ケース数 × STOP」です(既定 7 × 30GB)。`--cases "base sr"` で絞れます。
+- ブロックデバイスは中身を全部上書きします。始める前にデバイスパスの入力を求めます(`--yes` で省略)。マウント中なら止まります。
+- `--fresh` を付けると、各ケースの前に、NVMe の Trim(`nvme dsm --ad`、名前空間全体)でデバイスを空にします(`blkdiscard` は使いません。処理は `fdp_lib.sh`)。前のケースの GC を持ち越さないためです。
+- ブロックデバイスでは `writeAmpDeviceList` を自動で設定し、cachebench が SSD 内部の書き込み量(NAND)とデバイス WAF(NAND ÷ ホスト書込)を出します。FDP SSD なら FDP 統計ログ(Log Page 22h の MBMW)を使うのでベンダーを問いません。FDP でない SSD はベンダー別の SMART ログ(Samsung, Intel, Seagate など)を使い、どちらも取れなければ WARN になります。nvme-cli 2.x(`nvme fdp stats` が使える版)と root 権限が必要です。FDP の値はエンデュランスグループ単位なので、同じグループの他の namespace への書き込みも含みます。
+- 結果は `OUT/summary.tsv`(hit 率、NVM hit、byteMiss、書込バイト、WAF)、詳細は `OUT/<case>/`。
+- `-n` を付けると、設定 JSON とコマンドを作るだけで、実行はしません。
+- `navyBlockSize` はデバイスの LBA サイズに合わせて自動で決めます(4096 以上)。実デバイスは O_DIRECT で開くので、cachebench の既定値 512 のままだと、4KiB LBA の NVMe では `Device.cpp:625 [sync] IO error ... errno=22 (Invalid argument)` が出ます。自分で cachebench を動かすときも `"navyBlockSize": 4096` を入れてください。
+
+## 3c. FDP SSD で GC が起きないことの確認(`verify.sh --gc-check`)
+
+SR 単位の削除 + RUH Update + Trim で、デバイス側 GC(NAND 書込 > ホスト書込)が起きないかを実 SSD で見ます。
+
+```bash
+sudo ./verify.sh -d /dev/nvme1n1 --fdp on --gc-check -L ~/cachelib-ru
+```
+
+- 既定で、ケース `base noruh sr trim`、300GB 書込、CDN 風の合成負荷(`-W cdn`: 2KB〜1MB、get 90%)、BigHash off、各ケース前に NVMe の Trim を行います。`--cases` `-s` `-W` `--bighash-pct` で上書きできます。
+- BigHash を切るのは、BigHash のインプレース更新が GC を起こして SR の結果を隠すためです。
+- 判定は、ホスト書込が `--waf-window`(既定 20GB)以上の窓で測ったデバイス WAF(ΔNAND ÷ Δ物理書込)の、後半の最悪値です。NAND の統計は遅れて反映されるので、1 区間だけだと 0.2 や 2.1 のように散らばります。`sr` `trim` は `--waf-max`(既定 1.10)以下なら PASS。`base` `noruh` は超えれば「GC が見えている」として PASS(見えなければ WARN。NVM を SSD の大半にするか、書込を増やす)。
+- 区間ごとの値は `OUT/<case>/waf_interval.tsv`(累計書込 GB、区間 WAF)。`--progress-bytes` を小さくすると細かくなります。
+- NVM サイズ(`-c`)は、`--gc-check` では既定で `max`(デバイス全体を GiB 単位に切り下げ)です。`verify.sh` `verify_prop.sh` `kvsweep.sh` はどれも `-c max` が使えます。サイズは CacheLib が region / SR の単位に切り下げます(デバイス容量を超えたときだけエラーです)。
+
+### RU サイズと RU ごとの書込量の確認(`[RUDIAG]`)
+
+- **RU サイズ**: cachebench は起動時に、各ハンドルへ RUH Update をかけて新しい RU にし、その RUAMW(書き込める残り)を読みます。その最小値を RU サイズとし、SR をそれに合わせます(RUNS は名目上の値なので使いません。ログに `FDP: RU size ... from RUAMW of fresh RUs (... RUNS ...)` と出ます)。subRegion は 16〜256MiB で RU を割り切れる大きさ(IO アラインメントの倍数)から選びます。見つからなければ設定の SR のままで、警告が出ます。
+- **RU ごとの記録**: RUH Update のたびに、`[RUDIAG] h= upd= before= after= host= unpl= dev=` を `out.log` に記録します。`verify.sh` / `verify_prop.sh` は、これを `ru_diag.tsv` にまとめます。
+  - `before_B` / `after_B`: Update 直前 / 直後の RUAMW(RU に書ける残り)。RUAMW は、ホストの書込だけでなく、その RU へのあらゆる書込(GC のコピー、パディング)で減ります。シミュレーションでは -1 です。
+  - `host_B`: 前回の Update から今回までに、**CacheLib がそのハンドルで書いたバイト数**。SR 1 個ぶんになるはずです。
+  - `unpl_B`: 同じ期間に、ハンドルなしで書いたバイト数。FDP デバイスでは、ハンドル 0 の RU に入ります。
+  - `dev_GB`: その時点までのデバイス書込量です。WAF のグラフと照らし合わせるのに使います。
+  - `ru_cap_B`: 前回の `after_B`。つまり、その SR が受け取った RU の容量です。
+  - `taken_B`: RUAMW から見た、RU が実際に消費した量。`dev_B` = `taken_B` − `host_B` です。正ならデバイス自身がその RU に書いた量、負なら RUAMW の反映の遅れです。
+  - `case`: `exact`(1 対 1)、または次のタグの組み合わせです。
+    - `host`: CacheLib 側。書いた量が SR 1 個ぶんと違う。
+    - `unpl`: ハンドルなしの書込が混ざった。
+    - `cap-` / `cap+`: RU の容量が SR より小さい / 大きい。デバイス側です。
+    - `spill`: SR の一部が 2 個目の RU にあふれた。
+    - `open`: 書きかけの RU を残した。
+    - `dev+` / `dev-`: `dev_B` が正 / 負。
+  - 集計は 4 行で出ます。`host`(CacheLib 側)、`RU`(容量のばらつき、あふれ、書きかけ)、`device`(デバイス内部の書込)、`cause`(どれが当てはまるか)です。`first` の行は、最初のずれが起きたデバイス書込量を示します。
+  - 以前のビルドのログ(`host=` がない)も解析できます。この場合は「CacheLib は SR 1 個ぶん書いた」と仮定し、RU 側だけを判定します。出力済みのログを解析し直すには: `. ./fdp_lib.sh; rudiag_report OUT/trim/out.log /tmp/ru.tsv`
+  - `verify.sh` は、正の `dev_B` の合計を、`NAND - physical`(NAND とホストの書込の差)と並べて表示します。`summary.tsv` には `ru_extra_n`(`exact` でない回数)と `ru_extra_GB`(正の `dev_B` の合計)を出し、0 でなければ警告にします。シミュレーションでも、CacheLib 側(`host`)だけは判定します。
+- カウンタ:
+  - `navy_device_ru_left_nonzero` / `navy_device_ru_left_bytes`: Update 直前の RUAMW が 0 でなかった回数と、その合計。
+  - `navy_device_ruh_update_no_handle`: ハンドルが -1 で、Update が出なかった回数。0 でなければ FAIL です。
+  - `navy_bc_ruh_order_timeouts`: 前の SR の書込完了を待ちきれず(10 秒)に、次の SR を始めた回数。0 でなければ FAIL です。「前の SR」は同じ placement で 1 つ前に**割り当てた** SR です(最初に書いた順ではありません。書いた順で待つと、後から割り当てた SR を待ってバッファが回らなくなることがありました)。
+  - `navy_device_write_errors` / `navy_device_read_errors`: FDP のパススルー IO は分割されないため、1 回の IO は `max_hw_sectors_kb` と `max_segments × 4 KiB` の小さい方に抑えます(ログ: `Max Transfer size: N`)。これを超えると、バッファが物理的に散らばったときにカーネルが EINVAL で失敗させ、その SR は RU とずれます。
+  - `navy_device_unplaced_bytes`: ハンドルなしで書いたバイト数。
+- RU の中の単位(BlockCache の subRegion、BigHash log モードのバッチ、Nemo の Set-Group)は、すべて同じ規則で選びます: IO アラインメント(と bucket)の倍数で RU をちょうど割り切る大きさのうち、設定値に最も近いもの。設定値から変わったときは、ログに `... := N B (divides RU ...)` が出ます。
+
+### SR の WAF の出どころを調べる(`--sr-matrix`)
+
+```bash
+sudo ./verify.sh -d /dev/nvme0n1 --fdp on --gc-check --sr-matrix --clean-sr 3 -L ~/cachelib-ru
+```
+
+`sr`(adoption あり・再挿入あり)、`sr_noadopt`(adoption なし)、`sr_norein`(再挿入なし)、`sr_noadopt_norein`(どちらもなし)の 4 ケースを、毎回まっさらな SSD で走らせます。`summary.tsv` の `adoptions` `reinsertions` `rein_drops` `win_waf_worst`(窓の WAF の最悪値)`win_waf_half`(後半全体の WAF)を並べて、どの要因で WAF が増えるかを比べられます。`_norein` のケースは、再挿入が 0 であることも確認します。
+
+`--trim-matrix` は、同じ 4 通りを、回収した SR を Trim する設定で走らせます(`trim`、`trim_noadopt`、`trim_norein`、`trim_noadopt_norein`)。`sr_*` のケースは回収した SR を Trim しないので、古いデータは、同じ LBA に書き直されるまで、デバイスからは有効に見えます。両方を比べると、WAF の超過が「Trim しないことで残る、見かけ上有効なデータ」から来ているかを見分けられます。
+
+```bash
+sudo ./verify.sh -d /dev/nvme0n1 --fdp on --gc-check --trim-matrix --clean-sr 3 -L ~/cachelib-ru
+```
+
+ケースは `--cases` で自由に組み合わせられます(例: `--cases "sr_noadopt trim_noadopt"`)。
+
+### adoption(`navyAdoptSR`、`--no-adopt`)
+
+SR モードで空き SR がないとき、回収中の再挿入は、回収中の SR の空いた先頭を借りて(adopt して)書きます。借りた SR は、回収の終わりで trim できず、古い RU が一部有効なまま残るので、SSD 側 GC の原因になりえます。`--no-adopt`(cachebench では `"navyAdoptSR": false`)は、これを止めます。再挿入はなくならず、空き SR が足りないときは保留され、保留が上限を超えると破棄されます(`navy_bc_reinsert_deferred_drop`)。足りなければ `--clean-sr` を増やしてください(増やした分、NVM の容量が減ります)。`verify.sh` `verify_prop.sh` `kvsweep.sh` で使えます。
+
+## 3d. BigHash なし KV の簡易スイープ(`kvsweep.sh`)
+
+自分の KV 設定(MetaKV など)を `-b` で渡し、元の CacheLib(`base`、`reg:`)と SR(`sr:`)を、空き予約・in-mem バッファ数・スレッド数を変えて比べます。実行中に CPU、`/proc/diskstats`(書込・読出 MB/s、使用率)、VSZ/RSS を `--sample` 秒ごとに記録します(`iostat` があれば `iostat.log` も)。
+
+```bash
+# まず基準だけ(300GB 書込)
+sudo ./kvsweep.sh -d /dev/nvme1n1p2 -b my_metakv.json -c 240GiB -s 300GB --arms base -L ~/cachelib-ru
+# 全アーム
+sudo ./kvsweep.sh -d /dev/nvme1n1p2 -b my_metakv.json -c 240GiB -s 300GB -L ~/cachelib-ru
+```
+
+- アーム: `base`(設定そのまま、BigHash off)、`reg:CLEAN:BUFS:THREADS`(元の CacheLib 側の調整。BUFS ≥ 2×CLEAN)、`sr:SRMB:CLEANSR:BUFS:THREADS`(SR モード)。
+- `OUT/summary.tsv` に、ops/s、ヒット率、CPU(コア数換算)、VSZ/RSS ピーク、ディスク書込・読出・使用率、APP/Dev WAF が出ます。
+- `ops/s` は総 ops ÷ 実行時間です(ウォームアップ込み)。推移は `time.log` / `bytes.log` で見てください。
+- SR アームの再挿入などは `verify.sh` の `sr` ケースと同じ最小構成です。提案手法の分類器や ghost cache 等の設定は含みません。
+
+## 3e. 提案手法の動作確認(`verify_prop.sh`)
+
+SR 単位の削除、サイズ分類(otsu)、ghost cache による容量配分、再挿入閾値、DRAM の篩(`--admission` を付けたときだけ)が実際に働いたかを、カウンタで PASS/FAIL 判定します。SR と RU が 1 対 1 に対応しているか(`RUDIAG`)、バッファ・空き SR が足りたか(`sr_no_buffer`、`sr_no_free`、`deferred_drop`)も見ます。
+
+```bash
+sudo ./verify_prop.sh -d /dev/nvme1n1 --fdp on -c 240GiB -s 300GB -W my_metakv.json -L ~/cachelib-ru
+./verify_prop.sh -d /dev/shm/p.dev -c 2GiB -m 400MiB -s 4GB --fdp sim --sr-mb 256 --clean-sr 1 -t 8   # RAM
+```
+
+**実行前に知っておくこと**
+- ブロックデバイスを指定すると、中身が消えます。実行前に Trim をかけ(`--no-fresh` で省略)、`--yes` がなければデバイスのパスの入力を求めます。
+- `-s` は、デバイスに書いたバイト数(NAND ではなくホスト書込)で止まる量です。`-c max` は、デバイス全体を GiB 単位に切り下げた量です。
+- すべて PASS(WARN は可)なら終了コード 0、FAIL が 1 つでもあれば 1 です。結果のファイル(`out.log` `bytes.log` `time.log` `config.json` `cmd.sh`、`--fdp on` のときは `ru_diag.tsv` も)は `-o` の出力先に残ります。
+
+**負荷(`-b` / `-W`)**
+- `-b` なし(= `-W synthetic`)なら内蔵の合成負荷(サイズ 100B〜200KB、スレッド数は `-t`、DRAM は `-m`)です。
+- `-b FILE.json`(= `-W FILE.json`、`verify.sh` と同じ書き方)なら、自分の cachebench 設定を使います。このとき、負荷とスレッド数は JSON のものが使われ(`-t` は効きません)、DRAM も JSON に `cacheSizeMB` があればそれが使われます(`-m` は、なければ効きます)。`navy*` と `nvm*` の設定は、スクリプトが作り直します(残るのは `navyReaderThreads` `navyWriterThreads` `navyParcelMemoryMB` `navyBigHashBucketSize`)。`numOps` は 10<sup>12</sup> にして、`-s` で止めます。
+- JSON の `traceFileNames` が相対パスなら、JSON と同じディレクトリのトレースを使います。トレースが開けないと、cachebench はエラーを出さずにすぐ終わるので、`FAIL trace file not found` を出します。
+- JSON が `"repeatTraceReplay": true` でも、**false に直して実行します**(トレースは 1 回だけ再生し、終わったら実行も終わります。直したときは `note:` を 1 行出します)。トレースが `-s` で指定した書込量より短いと、STOP に届く前に終わります。そのときは `--repeat-trace`(`true` のまま繰り返す)か、小さい `-s` にしてください。`kvsweep.sh`(`-b`)と `verify.sh`(`-W FILE.json`)も同じです。
+
+**主な既定値と、本番では替える値**
+- 提案手法の文字列(`--otsu` `--cap-policy` `--cap-params` `--reinsert` `--reinsert-placement`)の既定は smoke 用です。本番の値に置き換えてください。`--admission`(DRAM の篩)はオプションで、付けなければ使いません。
+- SR の大きさは `--sr-mb`(既定 1024 MiB)です。`--fdp on` のときは、デバイスの RU の大きさ(RUAMW から読み取った値)に置き換わります。region は 16 MiB なので、SR は SR ÷ 16 MiB 個の region(= SubRegion)でできています(RU 64 MiB なら 4 個)。
+- バッファ数は、`--bufs`(既定 8)と、`2 × navyCleanRegions`(`navyCleanRegions` は `--clean-threads − 1`、最低 1)の大きいほうです。CacheLib は、さらに「配置(クラス)の数 × 2」を下限にします(既定の otsu はクラス 2 つなので 4)。バッファ 1 個は region 1 個分です。
+- `--sfifo R,R,..` は SR の追い出し順を変えます(`navySegmentedFifoSegmentRatio`)。指定なし = LRU、`1` = FIFO、`2,1,1` のように 2 つ以上 = Segmented FIFO です。結果の「SR eviction order」に、追い出し順が設定どおりか、セグメントごとの SR 数、降格数が出ます。`--sfifo-sr-pct` は別パッチ(5b)が必要です。
+
+**結果の見方**
+- `WARN navy_bc_sr_no_buffer` / `sr_no_free` は、バッファや空き SR を待った回数があるという意味で、エラーではありません(WARP の既定で数万回は普通です)。多いと ops/s が下がります。`--bufs` や `--clean-sr` を増やすと減ります。
+- WARP(模擬 FDP SSD、SFIFO 中心)で、CleanSR 1〜8、clean-threads 1〜8、負荷スレッド 2〜32、バッファ 4〜30 を試し、エラーも WAF の増加も出ませんでした。変わるのは、待つ回数と ops/s だけです。実機では未確認です。
+
+## 3f. 実験前の検証(`preflight.sh`)
+
+マシン(kernel、nvme-cli、cachebench のパッチ)、SSD(FDP 対応、`nvme fdp configs` の RU nominal size、RUH status、統計)、設定(SR 数、clean threads の範囲、RAM に収まるか)を、デバイスに書かずに確認します。
+
+```bash
+sudo ./preflight.sh -d /dev/nvme0n1 -L ~/cachelib-ru -c max -m 40GiB --sr-mb 1024 --clean-sr 2 --bufs 8 --clean-threads 4
+sudo ./preflight.sh -d /dev/nvme0n1 -L ~/cachelib-ru --run     # さらに 2GB 書く煙テスト(中身は消えます)
+```
+
+`--run` は `verify_prop.sh --fdp on` を 2GB だけ走らせ、起動ログの `FDP:` の行から、CacheLib が RU サイズを読めたか(`nvme fdp configs` の値と一致するか)を判定します。FAIL が出たら、実験の前に直してください。
+
+## 3g. 評価実験(`eval6.sh`):6 条件 × config、3 台並列
+
+1 つの config を 1 台の SSD に割り当て、6 条件を順に測ります。SSD 3 台なら 3 つの config を同時に進めます。各プロセスは自分の CPU の組とメモリ上限の中だけで動くので、スレッドの多い config が他の試験を遅くしません。
+
+```bash
+sudo ./eval6.sh -n -c kv.json -c cdn.json -c blk.json -L ~/cachelib-ru -o ./ev1   # DRY RUN(装置に何も書かない)
+sudo ./eval6.sh    -c kv.json -c cdn.json -c blk.json -L ~/cachelib-ru -o ./ev1   # basic -> calib -> main
+sudo ./eval6.sh    -c kv.json -c cdn.json -c blk.json -L ~/cachelib-ru -o ./ev1   # 途中で止めたら同じコマンドで再開
+```
+
+**config の一覧(`-C`)**:config が多いときは、会社(トレースの提供元)と種類(KV、CDN、Storage など)ごとに on/off できる一覧ファイルにまとめます。書式は bash です(例:`eval6.configs.example`)。
+
+```bash
+CONFIG_DIR=/data/cachelib-configs                  # 相対パスの起点(省略時は一覧ファイルの場所)
+COMPANIES=("1|Meta" "1|Twitter" "0|Alibaba")         # 会社別 on/off
+TYPES=("1|KV" "1|CDN" "0|Storage")                  # 種類別 on/off
+CONFIGS=(                                           # 個別 on/off | 会社 | 種類 | CONFIG_DIR からの相対パス
+"1|Meta|KV|meta/kvcache_202401.json"
+"0|Twitter|KV|twitter/cluster17.json"
+)
+```
+
+```bash
+sudo ./eval6.sh -n -C configs.list -o ./ev1    # 一覧の on/off 表と、組(同時に走る 3 つ)が出ます
+```
+
+- 動かすのは、個別・会社・種類の 3 つとも on の行だけです。on の行は上から 3 つずつ組になり、組の i 番目が i 台目の SSD で 6 条件すべてを走ります(条件の比較は同じ SSD の上)。
+- FAIL:`COMPANIES` / `TYPES` に無い名前(綴りの誤り)、書式の誤り、同じ config が 2 回 on、on の config が無い。off の行の誤りは WARN。CRLF の改行でも読めます。
+- 途中まで測った出力先で on/off を変え、測定済みの組の顔ぶれ(SSD や並走相手)が変わるときは FAIL で止まります。新しい組が後ろに増えるだけなら続けられます。
+- 出力の名前は `会社-種類-ファイル名`(例:`main/Meta-KV-kvcache_202401/prop/`)、`summary.tsv` には company と type の列が付きます。
+- 測定済みの出力先に DRY RUN を流しても、その中身は変えません(`-o/dry-run/` に書きます)。測定済みの試験の `config.json` / `cmd.sh` は、本番でも書き直しません。
+
+| 条件 | 内容 |
+|---|---|
+| `base` | config のまま(通常の CacheLib) |
+| `norein` | `base` から再挿入を外す(Region 単位の管理だけ) |
+| `sr` | `base` + SR 単位の削除(SR = RU。RU の大きさは CacheLib が RUAMW から読む)。ほかは config のまま |
+| `sr_norein` | `sr` から再挿入を外す |
+| `prop` | `base` + 提案手法(SR、Otsu の分類、ghost による容量配分、cb の再挿入)。追い出しは Region 単位 LRU。再挿入は cb だけが判定するので、config の `navyHitsReinsertionThreshold` / `navyProbabilityReinsertionThreshold` は消します(使われないため。`--reinsert ""` で cb を外したときは残し、それが判定します) |
+| `prop_nocap` | `prop` から容量配分を外す(BMR 保護なし) |
+| `base_end` | `base` をもう一度、必ず最後の波で。`base_end` − `base` は「順番だけ」で変わった量(SSD の摩耗・温度・状態など)。`summary` が各条件の効果と並べて `drift.tsv` に出し、効果の 25% を超えると LARGE と表示します(その大きさの条件差は、順番と実行ごとのばらつきから区別できない、の意味。1 回の再測定では順番とばらつきは分けられません)。要らなければ `--conds` から外します |
+
+**Region と空き Region(全条件で同じ)**:SR モードは Region を RU の約数(16〜256MiB で設定値に最も近いもの)に書き換え、空きは `--clean-sr` 個の SR です。通常の CacheLib も同じ Region 大きさにし、`navyCleanRegions` は「`--clean-sr` 個の SR とバイト数が最も近い値(1〜4)」に置き換えます(元の config の値、たとえば 161 は、空き 33GB とバッファ 322 面の DRAM を使うので採りません)。バッファは `navyCleanRegions × 2` 面が下限なので、4 なら `--bufs 8` と一致します。`navyCleanRegionThreads` は `navyCleanRegions + 1` 以下に切り詰めます。RU の大きさは `nvme fdp configs` で読み(読めなければ `--sr-mb`)、`--ru-mb` / `--clean-regions` で上書きできます。計画の表示の `note:` に、置き換えた値が出ます。
+
+6 条件で共通にそろえるもの: FDP on(`navyQDepth` が 0 なら 1)、バッファ数(`--bufs`。SR では SubRegion の大きさが変わることがあり、総量は少し変わります)、parcel、DRAM、スレッド数、`repeatTraceReplay` は false。KV の config(generator が `replay`)は BigHash を 0 にします。永続化(`cacheDir`、`usePosixShm`)は外します(残っていれば WARN)。
+
+**3 つの段階**
+1. `basic`:サーバそのもの。各 SSD を Trim → 10 秒待ち → fio(128k 順書込、4k ランダム読み)、3 台同時の順書込、トレースの読み出し速度、システム設定。`--basic-dir` に `done` があれば飛ばします。
+2. `calib`:各 config を単体で(`--calib-conds`、既定 `base,prop`)、そのあと 3 台同時に、NVM の 1.25 倍だけ書いて、ピーク RSS を測ります(NVM 240GiB なら 300GiB。NVM の小さい試験用 config でも最低 64GiB 書き、warmup は超えません。`--calib-bytes` で変えられます)。**index と ghost は NVM が一巡するまで育つので、短すぎる試験ではメモリを少なく見積もります。** 結果から、全プロセス共通のメモリ上限(最大ピーク × 1.2 + 2GiB)を `budget.json` に書きます。校正の最後の 2 割(書込量の軸。書込量が取れなければ時間)でピーク RSS がまだ 2% 以上増えていた試験は WARN になります(育ち切る前に測った疑い。`--calib-bytes` を増やして測り直してください)。
+3. `main`:条件ごとの「波」で進めます。波の前に、その波で使う SSD をすべて Trim し、ページキャッシュを捨てて(どの条件もトレースを冷えた状態から読む)10 秒待ち、3 台を同時に始め、3 台とも終わってから次の波に移ります(どの条件も同じ相手と並走します)。
+
+計測区間:warmup 1TiB、stop 15TiB(装置に書いたバイト)、統計は 50GiB ごと / 1M ops ごと / 10 分ごと(`bytes.log` / `ops.log` / `time.log`)。FINAL ブロックには、累積と Warmup 後の両方が入ります。結果の一覧は `summary.tsv` です(Warmup 後のヒット率、byteMiss、スループット、デバイス WAF、ピーク RSS、平均 CPU 使用コア数)。
+
+**資源の分け方と記録**
+- CPU:オンラインの CPU だけを、物理コア単位で 3 等分します(SMT の兄弟を別の試験に分けない)。先頭の 1 コア(`--reserve-cores`)と余りは OS と監視用です。NUMA ノードが分かれていれば、SSD と同じノードの組を割り当てます。
+- メモリ:systemd の scope で `MemoryMax`(上限を超えたらそのプロセスだけが止まる)、`MemorySwapMax=0`、`TasksMax=infinity`(スレッド数の上限を外す)。systemd が無ければ `taskset` だけ(メモリ上限なし、WARN)。
+- 記録:プロセスごとに RSS・ピーク RSS・スレッド数・CPU 時間・cgroup のメモリ・SSD の読み書きバイト(`mon.csv`)、システム全体の空きメモリ・各 CPU 組の使用率(`waves/*/sys.csv`)、あれば `iostat` と `mpstat`、実行前後の `nvme smart-log`。
+- 安全装置:ログが `--log-cap`(30GiB)を超えた試験、出力先の空きが `--min-free`(20GiB)を下回ったときは止めます。Ctrl-C は自分が起動したプロセスだけを止めます。終わった試験には設定のハッシュを残し、別の設定の結果に上書きしません。再起動で nvme の番号が入れ替わったら(シリアル番号で照合)止まります。各試験の終わりに、終了コード、Warmup と Stop の到達、FDP が有効か、SR と容量配分が条件どおりか、NAND 書込量(デバイス WAF の元。FDP 統計の MBMW)が取れたかを判定し、PASS / WARN / FAIL を出します。
+
+**止める・再開する・権限**
+- 途中で止めたいとき(別の端末から):`sudo ./eval6.sh --kill -o ./ev1`。本体と、本体が起動したもの(cachebench の scope、fio、監視、iostat)だけを止めます(他の実験の scope は名前で区別)。止めた試験には `killed`、出力先に `stopped.txt` を残し、done は付けません。同じコマンドで再開すると、止めた試験から測り直します。Ctrl-C でも同じです。
+- 同じ出力先で 2 つ同時には動きません(ロック)。
+- sudo で動かしても、終わるとき(正常終了・エラー・Ctrl-C・`--kill`)に出力先と basic の結果の中の root 所有のファイルを、sudo した利用者に戻します(`-o` で新しく作った親ディレクトリも)。他人のファイルには触れません。
+
+**ログの量(数日かかる実験)**:大きいのは 1M ops ごとの `ops.log` で、デバイスの統計は小さいです。終わった波の `ops.log`、`iostat.log`、`mpstat.log` は gzip します。
+
+| ログ | 間隔 | 量(1 試験、1 日あたりの目安) |
+|---|---|---|
+| `bytes.log`(主な解析軸) | 50GiB ごと | 15TiB で 300 ブロック、試験全体で約 5MB |
+| `time.log` | 10 分 | 約 2MB |
+| `ops.log` | 1M ops | 1 ブロック約 16KB(実測)。10 万 ops/s で約 140MB、55 万 ops/s で約 770MB。gzip で約 1/11(実測)。cachebench は 0.5 秒ごとに数えるので、どんなに速くても 1 日 2.8GB(gzip 後 250MB)が上限 |
+| `mon.csv`、`sys.csv` | `--interval`(10 秒) | それぞれ 1MB 未満 |
+| `iostat.log`(SSD ごとの行) | `--interval`(10 秒) | 3 台で約 6MB |
+| `mpstat.log`(CPU ごとの行) | `--mpstat-interval`(60 秒) | 約 3MB(CPU の組ごとの使用率は `sys.csv` に 10 秒ごと) |
+
+DRY RUN で出る WARN の例:NVM が SSD のごく一部(残りは SSD の GC の予備領域になり、どの条件でもデバイス WAF が 1 に近くなる)、warmup が NVM を一巡しない、config に再挿入が無い(`norein` = `base` になる)、トレースが tmpfs にある(RAM を使う)。
+
+## 4. FDP SSD で使うとき
+
+NavyConfig の FDP を有効にし(cachebench: `"deviceEnableFDP": true`、io_uring が必要)、
+デバイスを `nvmCachePaths` に指定します。起動ログの `FDP: N placement handles ... RU X bytes`
+で読み出せた値を確認してください。
+
+- PID: handle 0 = BigHash、1〜N−1 = BlockCache(自動)
+- SR の大きさ = RU(`navySuperRegionFromDevice`、既定 true)
+- RUH Update: `navyRuhUpdate`(既定 true。false にするとデバイス GC を観察できる)
+- Trim: `navyTrimOnReclaim`(既定 false)
+
+FDP SSD がない環境では `navySimFdpPlacementHandles` / `navySimFdpRuSizeMB` で模擬できます。
+ioctl 部分は実機では未確認です。
+
+詳しい機能の説明は `../ARCHITECTURE.html`。
+
+## 5. Appendix パッチ(試作、任意)
+
+`cachelib-v20240621-appendix-bighash-sr.patch` は、BigHash(Nemo)を BlockCache の SR に載せる試作です。
+`install.sh` は本体パッチしか当てません。使うときだけ、本体パッチを当てた checkout に手で当てて、ビルドし直してください。
+
+```bash
+git -C ~/cachelib-ru apply ~/deploy/cachelib-v20240621-appendix-bighash-sr.patch
+```
+
+- 設定: `"navyBigHashMode": "sr"`(SR モードが必要)。パラメータを付けるときは `"sr:ff=0.2/step=0.02/w=1/lambda=0/hmin=1"`
+- verify.sh: `--cases bhsr`(`BHSR="sr:ff=0.2/step=0"` を付けると BigHash の下限を 20% に固定)。`nemo_trim` / `bhsr_trim` は同じものに Trim on reclaim を付けたもの
+- パッチを当てていない build で bhsr を指定すると、設定エラーで FAIL します。ほかのケースには影響しません。
+- まだ試作段階です。段 1 の収束が遅い、ops/s が約 24% 低い、永続化に未対応(`../warp/warp_eval.html` の Appendix を参照)。
+
+### 5b. SFIFO パッチ(試作、任意)
+
+`cachelib-v20240621-appendix-sfifo.patch` は、SR の追い出し順を Segmented FIFO にするときの、セグメントの決め方を足す試作です(9 ファイル、約 12 KB)。BigHash パッチとは独立していて、本体パッチの上に当てます(BigHash パッチの後でも先でも可。ビルド確認は「本体 → BigHash → これ」の順)。
+
+```bash
+git -C ~/cachelib-ru apply ~/deploy/cachelib-v20240621-appendix-sfifo.patch
+```
+
+- 設定: `"navySfifoSrReinsertPct": [20, 35]`(`--sfifo R,R,..` と一緒に使う)。SR を封印するとき、その SR のうち再挿入で埋まったバイトの割合(%)を求め、しきい値を下回らない個数をセグメント番号にします。指定なしなら、これまでと同じ動き(提案手法の再挿入は pi なので、全 SR がセグメント 0 = FIFO と同じ)です。
+- verify_prop.sh: `--sfifo 2,1,1 --sfifo-sr-pct 20,35`。しきい値を付けなくても、「sealed SRs by reinserted share」(封印した SR の再挿入割合の分布)が出ます。このパッチを当てていない build では、`--sfifo-sr-pct` は効かず、分布の行も出ません(必ずこのパッチを当てた build で使ってください)。
+- WARP での結果は、ヒット率が FIFO と同じで、LRU より約 3 pt 低くなりました(`../warp/warp_eval.html` の SFIFO を参照)。使う利点は見つかっていません。

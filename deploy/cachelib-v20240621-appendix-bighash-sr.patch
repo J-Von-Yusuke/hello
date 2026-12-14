@@ -1,0 +1,1180 @@
+diff --git a/cachelib/allocator/nvmcache/NavySetup.cpp b/cachelib/allocator/nvmcache/NavySetup.cpp
+index ed3fcec..a216352 100644
+--- a/cachelib/allocator/nvmcache/NavySetup.cpp
++++ b/cachelib/allocator/nvmcache/NavySetup.cpp
+@@ -379,7 +379,30 @@ void setupCacheProtos(const navy::NavyConfig& config,
+     uint64_t blockCacheSize = enginesConfig.blockCache().getSize();
+     auto enginePairProto = cachelib::navy::createEnginePairProto();
+ 
+-    if (enginesConfig.isBigHashEnabled()) {
++    if (enginesConfig.isBigHashEnabled() &&
++        enginesConfig.blockCache().getRuConfig().bigHashMode == 3) {
++      // Nemo on BlockCache SRs (BigHashSr.h): no device range of its own, a
++      // Set-Group (size 0 = hosted) is one BlockCache entry filling a region
++      const auto& bhc = enginesConfig.bigHash();
++      const auto& ru = enginesConfig.blockCache().getRuConfig();
++      const uint32_t bucketSize = bhc.getBucketSize();
++      auto bigHash = cachelib::navy::createBigHashProto();
++      bigHash->setLayout(bigHashEndOffset, 0, bucketSize);
++      // an entry's size hint counts 512 B units in 16 bits: at most 32 MiB
++      const uint64_t sg = std::min<uint64_t>(
++          enginesConfig.blockCache().getRegionSize(), 32ull << 20);
++      bigHash->setNemo(sg - bucketSize, 0, ru.nemoFlushThreshold,
++                       ru.nemoHotFraction);
++      if (bhc.isBloomFilterEnabled()) {
++        bigHash->setBloomFilter(4, bhc.getBucketBfSize() * 8 / 4);
++      }
++      enginePairProto->setBigHash(std::move(bigHash), bhc.getSmallItemMaxSize());
++      bigHashStartOffset = bigHashEndOffset;
++      blockCacheSize = blockCacheSize == 0
++                           ? bigHashStartOffset - blockCacheStartOffset
++                           : blockCacheSize;
++      XLOG(INFO) << "BigHash on SRs (sr). blockCacheSize " << blockCacheSize;
++    } else if (enginesConfig.isBigHashEnabled()) {
+       uint64_t bigHashSize =
+           totalCacheSize * enginesConfig.bigHash().getSizePct() / 100ul;
+       const auto& ru = enginesConfig.blockCache().getRuConfig();
+diff --git a/cachelib/cachebench/cache/Cache.h b/cachelib/cachebench/cache/Cache.h
+index 5b27561..e091dd3 100644
+--- a/cachelib/cachebench/cache/Cache.h
++++ b/cachelib/cachebench/cache/Cache.h
+@@ -772,14 +772,23 @@ Cache<Allocator>::Cache(const CacheConfig& config,
+       std::string bhMode = config_.navyBigHashMode.empty()
+                                ? (config_.navyBigHashRuMode ? "log" : "inplace")
+                                : config_.navyBigHashMode;
+-      if (bhMode != "inplace" && bhMode != "log" && bhMode != "nemo") {
+-        throw std::invalid_argument("navyBigHashMode: inplace|log|nemo");
++      // "sr" or "sr:ff=0.2/step=0.02/..." (BigHashSr.h): Nemo on BlockCache SRs
++      if (bhMode.rfind("sr", 0) == 0 && (bhMode.size() == 2 || bhMode[2] == ':')) {
++        ru.bigHashSrParams = bhMode.size() > 3 ? bhMode.substr(3) : "";
++        bhMode = "sr";
+       }
+-      if (bhMode == "log" && ru.regionsPerSuperRegion == 0) {
++      if (bhMode != "inplace" && bhMode != "log" && bhMode != "nemo" &&
++          bhMode != "sr") {
++        throw std::invalid_argument("navyBigHashMode: inplace|log|nemo|sr[:params]");
++      }
++      if ((bhMode == "log" || bhMode == "sr") && ru.regionsPerSuperRegion == 0) {
+         throw std::invalid_argument(
+-            "navyBigHashMode=log requires navySuperRegionSizeMB > 0");
++            "navyBigHashMode=log|sr requires navySuperRegionSizeMB > 0");
+       }
+-      ru.bigHashMode = bhMode == "log" ? 1 : (bhMode == "nemo" ? 2 : 0);
++      ru.bigHashMode = bhMode == "log"    ? 1
++                       : bhMode == "nemo" ? 2
++                       : bhMode == "sr"   ? 3
++                                          : 0;
+       ru.nemoSetGroupSize = config_.navyNemoSetGroupSizeMB * MB;
+       ru.nemoFlushThreshold = config_.navyNemoFlushThreshold;
+       ru.nemoHotFraction = config_.navyNemoHotFraction;
+diff --git a/cachelib/navy/Factory.cpp b/cachelib/navy/Factory.cpp
+index 068e976..ca68099 100644
+--- a/cachelib/navy/Factory.cpp
++++ b/cachelib/navy/Factory.cpp
+@@ -141,8 +141,15 @@ class BlockCacheProtoImpl final : public BlockCacheProto {
+     config_.reinsertCb = ru.reinsertCb;
+     config_.ghostFrac = ru.ghostFrac;
+     bigHashCb_ = ru.bigHashCb;
++    config_.foreignPlacements = ru.bigHashMode == 3 ? 1 : 0; // BigHashSr.h
++    config_.bigHashSrParams = ru.bigHashSrParams;
+   }
+ 
++  // BigHash on SRs: the BlockCache hosts BigHash's Set-Groups
++  bool bigHashOnSr() const { return config_.foreignPlacements > 0; }
++  void dropBigHashOnSr() { config_.foreignPlacements = 0; }
++  const std::string& bigHashSrParams() const { return config_.bigHashSrParams; }
++
+   void setSmallItemMaxSize(uint64_t s) { config_.smallItemMaxSize = s; }
+   const std::string& bigHashCb() const { return bigHashCb_; }
+   double ghostFrac() const { return config_.ghostFrac; }
+@@ -221,6 +228,8 @@ class BigHashProtoImpl final : public BigHashProto {
+       n.device = config_.device;
+       n.checkExpired = std::move(checkExpired);
+       n.destructorCb = std::move(config_.destructorCb);
++      n.ghostFrac = config_.ghostFrac;
++      n.srParams = config_.ruCb; // hosted mode only (setHost)
+       if (bloomFilterEnabled_) {
+         n.bfNumHashes = numHashes_;
+         n.bfBitsPerHash = hashTableBitSize_;
+@@ -273,15 +282,40 @@ class EnginePairProtoImpl final : public EnginePairProto {
+                     JobScheduler& scheduler) {
+     std::unique_ptr<Engine> bh;
+     auto* bcp = dynamic_cast<BlockCacheProtoImpl*>(blockCacheProto_.get());
++    bool onSr = false;
++    std::string cbSpec;
++    double ghostFrac = 0.05;
+     if (bcp != nullptr) {
+       bcp->setSmallItemMaxSize(bigHashProto_ ? smallItemMaxSize_ : 0);
++      if (!bigHashProto_) {
++        bcp->dropBigHashOnSr();
++      }
++      onSr = bcp->bigHashOnSr();
++      cbSpec = onSr ? bcp->bigHashSrParams() : bcp->bigHashCb();
++      ghostFrac = bcp->ghostFrac();
++    }
++
++    std::unique_ptr<Engine> bc;
++    auto makeBc = [&] {
++      if (blockCacheProto_) {
++        auto bcProto =
++            dynamic_cast<BlockCacheProtoImpl*>(blockCacheProto_.get());
++        if (bcProto != nullptr) {
++          bcProto->setDevice(device);
++          bc = std::move(*bcProto).create(scheduler, checkExpired,
++                                          destructorCb);
++        }
++      }
++    };
++    if (onSr) {
++      makeBc(); // the host comes first
+     }
+ 
+     if (bigHashProto_) {
+       auto bhProto = dynamic_cast<BigHashProtoImpl*>(bigHashProto_.get());
+       if (bhProto != nullptr) {
+         if (bcp != nullptr) {
+-          bhProto->setRuCb(bcp->bigHashCb(), bcp->ghostFrac());
++          bhProto->setRuCb(cbSpec, ghostFrac);
+         }
+         bhProto->setDevice(device);
+         bhProto->setDestructorCb(destructorCb);
+@@ -289,13 +323,30 @@ class EnginePairProtoImpl final : public EnginePairProto {
+       }
+     }
+ 
+-    std::unique_ptr<Engine> bc;
+-    if (blockCacheProto_) {
+-      auto bcProto = dynamic_cast<BlockCacheProtoImpl*>(blockCacheProto_.get());
+-      if (bcProto != nullptr) {
+-        bcProto->setDevice(device);
+-        bc = std::move(*bcProto).create(scheduler, checkExpired, destructorCb);
++    if (!onSr) {
++      makeBc();
++    } else {
++      auto* nemo = dynamic_cast<NemoCache*>(bh.get());
++      auto* blk = dynamic_cast<BlockCache*>(bc.get());
++      if (nemo == nullptr || blk == nullptr) {
++        throw std::invalid_argument("BigHash on SRs needs Nemo + BlockCache");
+       }
++      NemoCache::Host h;
++      h.put = [blk](HashedKey k, BufferView v) {
++        return blk->insertForeign(k, v);
++      };
++      h.read = [blk](HashedKey k, uint32_t vsz, uint64_t off, uint32_t len,
++                     Buffer& out) {
++        return blk->readForeign(k, vsz, off, len, out);
++      };
++      h.detach = [blk] {
++        blk->drain();
++        blk->setForeignEvict(nullptr);
++      };
++      h.maxSGs = blk->getSize() / nemo->setGroupSize();
++      nemo->setHost(std::move(h));
++      blk->setForeignEvict(
++          [nemo](HashedKey k, BufferView v) { nemo->onHostEvict(k, v); });
+     }
+ 
+     return EnginePair{std::move(bh), std::move(bc), smallItemMaxSize_,
+diff --git a/cachelib/navy/bighash/NemoCache.cpp b/cachelib/navy/bighash/NemoCache.cpp
+index 967d2f3..0620d06 100644
+--- a/cachelib/navy/bighash/NemoCache.cpp
++++ b/cachelib/navy/bighash/NemoCache.cpp
+@@ -3,6 +3,8 @@
+ #include <folly/ScopeGuard.h>
+ #include <folly/logging/xlog.h>
+ 
++#include <algorithm>
++#include <chrono>
+ #include <cstring>
+ 
+ #include "cachelib/navy/bighash/BucketStorage.h"
+@@ -26,8 +28,14 @@ NemoCache::NemoCache(Config&& c)
+       device_{*c.device},
+       checkExpired_{std::move(c.checkExpired)},
+       destructorCb_{std::move(c.destructorCb)},
+-      placementHandle_{device_.acquirePlacementHandle(0)} { // PID 0
+-  if (sgSize_ == 0 || sgSize_ % bucketSize_ != 0 || c.cacheSize < sgSize_) {
++      placementHandle_{device_.acquirePlacementHandle(0)}, // PID 0
++      bfNumHashes_{c.bfNumHashes},
++      bfBitsPerHash_{c.bfBitsPerHash},
++      ghostFrac_{c.ghostFrac},
++      srParams_{c.srParams} {
++  // cacheSize 0 = hosted: the slots come with setHost
++  if (sgSize_ == 0 || sgSize_ % bucketSize_ != 0 ||
++      (c.cacheSize != 0 && c.cacheSize < sgSize_)) {
+     throw std::invalid_argument(folly::sformat(
+         "Nemo: SG size {} must be a multiple of bucket {} and <= size {}",
+         sgSize_, bucketSize_, c.cacheSize));
+@@ -36,16 +44,13 @@ NemoCache::NemoCache(Config&& c)
+     throw std::invalid_argument("Nemo: ruSize must be a multiple of SG size");
+   }
+   numSlots_ = c.cacheSize / sgSize_;
+-  if (numSlots_ < 2) {
++  if (c.cacheSize != 0 && numSlots_ < 2) {
+     throw std::invalid_argument("Nemo needs >= 2 on-flash Set-Groups");
+   }
+   setsPerSG_ = static_cast<uint32_t>(sgSize_ / bucketSize_);
+   flushThreshold_ = c.flushThreshold ? c.flushThreshold
+                                      : std::max<uint32_t>(setsPerSG_ / 2, 1);
+-  slotSeq_.assign(numSlots_, 0);
+-  hot_.resize(numSlots_);
+-  bf_ = BloomFilter(static_cast<uint32_t>(numSlots_ * setsPerSG_),
+-                    c.bfNumHashes, c.bfBitsPerHash);
++  initSlots();
+   for (auto& m : mem_) {
+     m = device_.makeIOBuffer(sgSize_); // aligned: written with one O_DIRECT IO
+   }
+@@ -72,6 +77,55 @@ NemoCache::~NemoCache() {
+   if (flusher_.joinable()) {
+     flusher_.join();
+   }
++  if (hosted()) {
++    host_.detach(); // no onHostEvict into a destroyed Nemo
++    ruogc::BigHashEngine* mine = ru_.get();
++    ruogc::gBigHash.compare_exchange_strong(mine, nullptr);
++  }
++}
++
++void NemoCache::initSlots() {
++  slotSeq_.assign(numSlots_, 0);
++  hot_.clear();
++  hot_.resize(numSlots_);
++  if (numSlots_ > 0) {
++    bf_ = BloomFilter(static_cast<uint32_t>(numSlots_ * setsPerSG_),
++                      bfNumHashes_, bfBitsPerHash_);
++  }
++}
++
++std::string NemoCache::sgKey(uint64_t seq, uint64_t slot) {
++  std::string k("\x01nemo-sg", 8);
++  k.append(reinterpret_cast<const char*>(&seq), sizeof(seq));
++  k.append(reinterpret_cast<const char*>(&slot), sizeof(slot));
++  return k;
++}
++
++void NemoCache::setHost(Host h) {
++  if (h.maxSGs < 2 || hosted() || numSlots_ != 0 || !h.put || !h.read ||
++      !h.detach) {
++    throw std::invalid_argument("Nemo host: once, >= 2 SGs, put/read/detach");
++  }
++  sr_ = ruogc::BigHashSrConfig::parse(srParams_);
++  // sketch ~ one counter per 256 B of the host (objects BigHash could hold)
++  ru_ = std::make_unique<ruogc::BigHashEngine>(
++      ghostFrac_, 2 * sgSize_, sr_.items ? sr_.items : h.maxSGs * sgSize_ / 256);
++  {
++    std::unique_lock<folly::SharedMutex> g{sgLock_};
++    host_ = std::move(h);
++    numSlots_ = host_.maxSGs;
++    initSlots();
++    freeSlots_.clear();
++    for (uint64_t s = numSlots_; s-- > 0;) {
++      freeSlots_.push_back(s);
++    }
++  }
++  ruogc::gBigHash.store(ru_.get());
++  XLOGF(INFO,
++        "Nemo hosted on BlockCache SRs: up to {} SGs x {} MiB, sketch {} B, "
++        "lambda {}, hmin {}",
++        numSlots_, sgSize_ >> 20, ru_->sketch.memoryBytes(), sr_.lambda,
++        sr_.hmin);
+ }
+ 
+ void NemoCache::initMem(int buf) {
+@@ -101,7 +155,16 @@ void NemoCache::reset() {
+   for (auto& h : hot_) {
+     h.clear();
+   }
+-  bf_.reset();
++  if (numSlots_ > 0) {
++    bf_.reset();
++  }
++  if (hosted()) { // SGs still in the host are ignored (slotSeq_ 0)
++    order_.clear();
++    freeSlots_.clear();
++    for (uint64_t s = numSlots_; s-- > 0;) {
++      freeSlots_.push_back(s);
++    }
++  }
+   itemCount_.set(0);
+ }
+ 
+@@ -123,8 +186,11 @@ Status NemoCache::insert(HashedKey hk, BufferView value) {
+   // destructor callbacks run after our locks are released (they may call
+   // back into NvmCache, which can call couldExist() -> lock-order cycle)
+   std::vector<std::pair<Buffer, Buffer>> victims;
+-  DestructorCallback collect = [&victims](HashedKey k, BufferView v,
+-                                          DestructorEvent) {
++  DestructorCallback collect = [this, &victims](HashedKey k, BufferView v,
++                                                DestructorEvent) {
++    if (ru_) { // hosted: a full NEW set evicts too (BigHash ghost)
++      ru_->onEvicted(k.keyHash(), k.key().size() + v.size());
++    }
+     victims.emplace_back(Buffer{makeView(k.key())}, Buffer{v});
+   };
+   {
+@@ -153,6 +219,9 @@ Status NemoCache::insert(HashedKey hk, BufferView value) {
+   evictionCount_.add(evicted);
+   logicalWritten_.add(hk.key().size() + value.size());
+   succInsertCount_.inc();
++  if (ru_) {
++    ru_->onInsert(hk.key().size() + value.size());
++  }
+   if (overflowed &&
+       overflow_.fetch_add(1, std::memory_order_relaxed) + 1 >= flushThreshold_) {
+     tryRotate();
+@@ -195,19 +264,54 @@ Status NemoCache::lookup(HashedKey hk, Buffer& value) {
+         }
+         value = Buffer{v};
+         succLookupCount_.inc();
++        if (ru_) {
++          ru_->sketch.inc(hk.keyHash());
++        }
+         return Status::Ok;
+       }
+     }
+   }
+   auto buf = device_.makeIOBuffer(bucketSize_);
+-  for (uint64_t r = 0; r < numSlots_; r++) { // newest -> oldest
+-    const uint64_t slot = (head_ + numSlots_ - 1 - r) % numSlots_;
+-    if (slotSeq_[slot] == 0 || !bf_.couldExist(bfIdx(slot, s), hk.keyHash())) {
+-      continue;
++  struct Cand {
++    uint64_t r, slot, seq;
++  };
++  std::vector<Cand> cand; // SGs whose filter matches, newest -> oldest
++  const uint64_t n = hosted() ? order_.size() : numSlots_;
++  for (uint64_t r = 0; r < n; r++) {
++    const uint64_t slot = hosted() ? order_[n - 1 - r]
++                                   : (head_ + numSlots_ - 1 - r) % numSlots_;
++    if (slotSeq_[slot] != 0 && bf_.couldExist(bfIdx(slot, s), hk.keyHash())) {
++      cand.push_back({r, slot, slotSeq_[slot]});
+     }
++  }
++  if (hosted()) {
++    // a host read can wait for the region lock of a reclaim that is calling
++    // onHostEvict (sgLock_ exclusive): holding sgLock_ here deadlocked (cmp1).
++    // Without it an SG may leave meanwhile: its key (seq) is then gone
++    // (NotFound, skipped) and FIFO eviction means no older SG still has it.
++    sg.unlock();
++  }
++  for (const auto& c : cand) {
++    const uint64_t slot = c.slot, r = c.r;
+     flashSetReads_.inc();
+-    if (!device_.read(slotOffset(slot) + uint64_t{s} * bucketSize_,
+-                      bucketSize_, buf.data())) {
++    if (hosted()) {
++      const std::string key = sgKey(c.seq, slot);
++      const Status st =
++          host_.read(HashedKey{key}, static_cast<uint32_t>(sgSize_),
++                     uint64_t{s} * bucketSize_, bucketSize_, buf);
++      if (st == Status::Retry) {
++        return Status::Retry; // its SR is being reclaimed: never an older copy
++      }
++      if (st == Status::NotFound) {
++        hostNotYet_.inc(); // not put yet (FLUSHING answered) or just evicted
++        continue;
++      }
++      if (st != Status::Ok) {
++        ioErrorCount_.inc();
++        return Status::DeviceError;
++      }
++    } else if (!device_.read(slotOffset(slot) + uint64_t{s} * bucketSize_,
++                             bucketSize_, buf.data())) {
+       ioErrorCount_.inc();
+       return Status::DeviceError;
+     }
+@@ -224,7 +328,9 @@ Status NemoCache::lookup(HashedKey hk, Buffer& value) {
+       return Status::NotFound;
+     }
+     value = Buffer{v};
+-    if (r >= static_cast<uint64_t>(numSlots_ * (1.0 - hotFraction_))) {
++    if (ru_) {
++      ru_->sketch.inc(hk.keyHash());
++    } else if (r >= static_cast<uint64_t>(numSlots_ * (1.0 - hotFraction_))) {
+       std::lock_guard<folly::SpinLock> hl{hotLock_[slot % hotLock_.size()]};
+       hot_[slot].insert(hk.keyHash());
+     }
+@@ -395,7 +501,165 @@ void NemoCache::evictSlot(uint64_t slot) {
+   device_.onReclaimUnitFreed(slotOffset(slot), sgSize_); // e.g. Trim
+ }
+ 
++uint64_t NemoCache::sealFlushing(uint64_t slot) {
++  uint64_t used = 0;
++  for (uint32_t s = 0; s < setsPerSG_; s++) {
++    Bucket& b = memSet(flushing_, s);
++    used += bucketCapacity_ - b.remainingBytes();
++    for (auto it = b.getFirst(); !it.done(); it = b.getNext(it)) {
++      bf_.set(bfIdx(slot, s), it.keyHash()); // slot not visible yet
++    }
++    b.setChecksum(Bucket::computeChecksum(BufferView{
++        bucketSize_, mem_[flushing_].data() + uint64_t{s} * bucketSize_}));
++  }
++  return used;
++}
++
++// hosted: publish the slot, then hand the SG to the host. Until put returns,
++// FLUSHING (searched before any SG) answers for it.
++void NemoCache::flushHosted() {
++  uint64_t slot = 0, seq = 0;
++  {
++    std::unique_lock<folly::SharedMutex> g{sgLock_};
++    if (!freeSlots_.empty()) {
++      slot = freeSlots_.back();
++      freeSlots_.pop_back();
++      seq = ++nextSeq_;
++    }
++  }
++  const int done = flushing_;
++  if (seq != 0) {
++    const uint64_t used = sealFlushing(slot);
++    {
++      std::unique_lock<folly::SharedMutex> g{sgLock_};
++      slotSeq_[slot] = seq;
++      order_.push_back(slot);
++    }
++    const std::string key = sgKey(seq, slot);
++    Status st;
++    for (int i = 0; (st = host_.put(HashedKey{key}, mem_[done].view())) ==
++                        Status::Retry &&
++                    i < 10000;
++         i++) {
++      hostPutRetries_.inc(); // no clean region yet: the host is reclaiming
++      std::this_thread::sleep_for(std::chrono::milliseconds(1));
++    }
++    if (st == Status::Ok) {
++      physicalWritten_.add(sgSize_);
++      fillBytes_.add(used);
++      fillCapacity_.add(uint64_t{setsPerSG_} * bucketCapacity_);
++      std::shared_lock<folly::SharedMutex> g{sgLock_};
++      ru_->cap.store(std::max<uint64_t>(order_.size(), 2) * sgSize_,
++                     std::memory_order_relaxed);
++    } else {
++      hostDrops_.inc(); // as if evicted at once (keeps what passes the rule)
++      onHostEvict(HashedKey{key}, mem_[done].view());
++    }
++  } else {
++    hostDrops_.inc();
++  }
++  {
++    std::unique_lock<folly::SharedMutex> g{sgLock_};
++    flushing_ = -1;
++  }
++  initMem(done);
++  {
++    std::unique_lock<folly::SharedMutex> g{sgLock_};
++    spare_ = done;
++  }
++  flushCount_.inc();
++}
++
++void NemoCache::onHostEvict(HashedKey hk, BufferView sg) {
++  uint64_t seq = 0, slot = 0;
++  const auto k = hk.key();
++  if (k.size() != 24 || sg.size() < sgSize_ ||
++      std::memcmp(k.data(), "\x01nemo-sg", 8) != 0) {
++    return;
++  }
++  std::memcpy(&seq, k.data() + 8, 8);
++  std::memcpy(&slot, k.data() + 16, 8);
++  {
++    std::unique_lock<folly::SharedMutex> g{sgLock_};
++    if (slot >= numSlots_ || slotSeq_[slot] != seq) {
++      return; // not live
++    }
++    slotSeq_[slot] = 0;
++    order_.erase(std::find(order_.begin(), order_.end(), slot));
++    for (uint32_t s = 0; s < setsPerSG_; s++) {
++      bf_.clear(bfIdx(slot, s));
++    }
++    freeSlots_.push_back(slot);
++    ru_->cap.store(std::max<uint64_t>(order_.size(), 2) * sgSize_,
++                   std::memory_order_relaxed);
++  }
++  hostEvicts_.inc();
++  sgEvictCount_.inc();
++  ruogc::gEvicted[1].store(true, std::memory_order_relaxed); // admit fill
++  const double thr = sr_.threshold(ru_->mu());
++  uint64_t dropped = 0, evicted = 0;
++  for (uint32_t s = 0; s < setsPerSG_; s++) {
++    BufferView view{bucketSize_, sg.data() + uint64_t{s} * bucketSize_};
++    const auto* bucket = reinterpret_cast<const Bucket*>(view.data());
++    if (Bucket::computeChecksum(view) != bucket->getChecksum() ||
++        bucket->generationTime() != generation_) {
++      continue;
++    }
++    // views into sg (valid during the host's callback); NEW's victims copied
++    std::vector<std::pair<HashedKey, BufferView>> droppedHere;
++    std::vector<std::pair<Buffer, Buffer>> victims;
++    DestructorCallback collect = [this, &victims](HashedKey kk, BufferView v,
++                                                  DestructorEvent) {
++      ru_->onEvicted(kk.keyHash(), kk.key().size() + v.size());
++      victims.emplace_back(Buffer{makeView(kk.key())}, Buffer{v});
++    };
++    SCOPE_EXIT {
++      if (destructorCb_) {
++        for (auto& [kk, v] : droppedHere) {
++          destructorCb_(kk, v, DestructorEvent::Recycled);
++        }
++        for (auto& [kk, v] : victims) {
++          destructorCb_(makeHK(kk), v.view(), DestructorEvent::Recycled);
++        }
++      }
++    };
++    std::shared_lock<folly::SharedMutex> g{sgLock_};
++    std::lock_guard<std::mutex> sl{setLock_[s % kSetLocks]};
++    for (auto it = bucket->getFirst(); !it.done(); it = bucket->getNext(it)) {
++      if (it.value().size() == 0) {
++        continue; // tombstone expires with its SG
++      }
++      const HashedKey ek =
++          HashedKey::precomputed(toStringPiece(it.key()), it.keyHash());
++      if (ru_->sketch.estimate(it.keyHash()) >= thr &&
++          !newerCopyMayExist(ek, s, slot)) {
++        Bucket& o = memSet(old_, s);
++        if (o.remainingBytes() >=
++            entrySlotSize(it.key().size(), it.value().size())) {
++          o.insert(ek, it.value(), checkExpired_, nullptr);
++        } else {
++          evicted += memSet(new_, s)
++                         .insert(ek, it.value(), checkExpired_, collect)
++                         .first;
++          overflow_.fetch_add(1, std::memory_order_relaxed);
++        }
++        hotReinsertCount_.inc();
++        continue;
++      }
++      ru_->onEvicted(it.keyHash(), it.key().size() + it.value().size());
++      dropped++;
++      droppedHere.emplace_back(ek, it.value());
++    }
++  }
++  itemCount_.sub(std::min<uint64_t>(dropped + evicted, itemCount_.get()));
++  evictionCount_.add(dropped + evicted);
++}
++
+ void NemoCache::flushOne() {
++  if (hosted()) {
++    flushHosted();
++    return;
++  }
+   const uint64_t slot = head_; // only the flusher advances head_
+   const bool occupied = slotSeq_[slot] != 0;
+   if (occupied) {
+@@ -473,6 +737,20 @@ void NemoCache::getCounters(const CounterVisitor& visitor) const {
+   const uint64_t cap = fillCapacity_.get();
+   visitor("navy_bh_nemo_fill_rate_pct",
+           cap ? 100.0 * fillBytes_.get() / cap : 0.0);
++  if (ru_) { // hosted on BlockCache SRs
++    visitor("navy_bhsr_live_bytes", ru_->cap.load(std::memory_order_relaxed));
++    visitor("navy_bhsr_host_evicts", hostEvicts_.get());
++    visitor("navy_bhsr_put_retries", hostPutRetries_.get());
++    visitor("navy_bhsr_drops", hostDrops_.get());
++    visitor("navy_bhsr_read_not_yet", hostNotYet_.get());
++    visitor("navy_bhsr_mu", ru_->mu());
++    visitor("navy_bhsr_threshold", sr_.threshold(ru_->mu()));
++    visitor("navy_bhsr_ghost_entries", ru_->ghost.entries());
++    const auto x = ru_->ghost.stats(0);
++    visitor("navy_bhsr_ghost_hit_bytes", x.ghB);
++    visitor("navy_bhsr_ghost_hits", x.ghN);
++    visitor("navy_bhsr_ghost_evict_bytes", x.evB);
++  }
+ }
+ 
+ } // namespace facebook::cachelib::navy
+diff --git a/cachelib/navy/bighash/NemoCache.h b/cachelib/navy/bighash/NemoCache.h
+index eb47b06..41f2017 100644
+--- a/cachelib/navy/bighash/NemoCache.h
++++ b/cachelib/navy/bighash/NemoCache.h
+@@ -22,6 +22,11 @@
+ //    on-flash PBFG pool is omitted at this scale). Lookup: NEW, OLD,
+ //    FLUSHING, then flash SGs newest -> oldest whose filter matches.
+ //  - Not persistent (recover() returns false).
++//  - Hosted (cacheSize 0, setHost; block_cache/BigHashSr.h): no ring of its
++//    own. A flushed SG becomes one entry of a BlockCache placement (key
++//    sgKey); the host evicts it with its SR and hands it back (onHostEvict):
++//    objects whose sketch hits reach max(hmin, mu_BH + lambda) go back into
++//    OLD/NEW, the rest into BigHash's ghost (ruogc::gBigHash).
+ 
+ #include <folly/SharedMutex.h>
+ #include <folly/SpinLock.h>
+@@ -30,6 +35,7 @@
+ #include <array>
+ #include <atomic>
+ #include <condition_variable>
++#include <functional>
+ #include <mutex>
+ #include <thread>
+ #include <vector>
+@@ -37,6 +43,7 @@
+ #include "cachelib/common/AtomicCounter.h"
+ #include "cachelib/common/BloomFilter.h"
+ #include "cachelib/navy/bighash/Bucket.h"
++#include "cachelib/navy/block_cache/BigHashSr.h"
+ #include "cachelib/navy/common/Buffer.h"
+ #include "cachelib/navy/common/Device.h"
+ #include "cachelib/navy/engine/Engine.h"
+@@ -58,6 +65,8 @@ class NemoCache final : public Engine {
+     Device* device{};
+     ExpiredCheck checkExpired;
+     DestructorCallback destructorCb;
++    double ghostFrac{0.05};  // hosted: BigHash ghost window
++    std::string srParams;    // hosted: BigHashSrConfig
+   };
+ 
+   explicit NemoCache(Config&& config);
+@@ -65,7 +74,24 @@ class NemoCache final : public Engine {
+   NemoCache& operator=(const NemoCache&) = delete;
+   ~NemoCache() override;
+ 
+-  uint64_t getSize() const override { return numSlots_ * sgSize_; }
++  // hosted mode: SGs live in the host (BlockCache foreign placement)
++  struct Host {
++    std::function<Status(HashedKey, BufferView)> put;
++    // (key, SG size, offset, length, out)
++    std::function<Status(HashedKey, uint32_t, uint64_t, uint32_t, Buffer&)>
++        read;
++    std::function<void()> detach; // the host stops calling onHostEvict
++    uint64_t maxSGs{0};           // host capacity / SG size
++  };
++  void setHost(Host h); // once, before use
++  // the host evicts SG hk (reclaim thread; never waits for the flusher)
++  void onHostEvict(HashedKey hk, BufferView sg);
++  uint64_t setGroupSize() const { return sgSize_; }
++
++  uint64_t getSize() const override {
++    return hosted() ? ru_->cap.load(std::memory_order_relaxed)
++                    : numSlots_ * sgSize_;
++  }
+   // DRAM SGs + Bloom filters. Called by the Navy driver before scheduling an
+   // async lookup job: a cheap "no" here avoids a thread-pool wakeup per miss.
+   bool couldExist(HashedKey hk) override;
+@@ -98,12 +124,17 @@ class NemoCache final : public Engine {
+     return cacheBaseOffset_ + slot * sgSize_;
+   }
+   void initMem(int buf);
++  void initSlots(); // slotSeq_, hot_, bf_ for numSlots_
+   // rotate OLD -> FLUSHING if the flusher is idle; caller holds no locks
+   bool tryRotate();
+   void flusherLoop();
+   void flushOne(); // flusher thread only
++  void flushHosted();
++  uint64_t sealFlushing(uint64_t slot); // Bloom + checksums, returns used
+   void evictSlot(uint64_t slot);
+   bool newerCopyMayExist(HashedKey hk, uint32_t s, uint64_t evictSlot);
++  bool hosted() const { return host_.maxSGs != 0; }
++  static std::string sgKey(uint64_t seq, uint64_t slot);
+ 
+   const uint64_t cacheBaseOffset_;
+   const uint32_t bucketSize_;
+@@ -119,6 +150,17 @@ class NemoCache final : public Engine {
+   uint32_t flushThreshold_{0};
+   uint32_t bucketCapacity_{0};
+   uint64_t generation_{0};
++  const uint32_t bfNumHashes_, bfBitsPerHash_;
++
++  // hosted mode
++  Host host_;
++  const double ghostFrac_;
++  const std::string srParams_;
++  ruogc::BigHashSrConfig sr_;
++  std::unique_ptr<ruogc::BigHashEngine> ru_;
++  std::vector<uint64_t> order_;     // live slots, oldest first (sgLock_)
++  std::vector<uint64_t> freeSlots_; // (sgLock_)
++  mutable AtomicCounter hostPutRetries_, hostDrops_, hostEvicts_, hostNotYet_;
+ 
+   // DRAM SGs (indices into mem_), guarded by sgLock_
+   std::array<Buffer, 3> mem_;
+diff --git a/cachelib/navy/block_cache/BigHashSr.h b/cachelib/navy/block_cache/BigHashSr.h
+new file mode 100644
+index 0000000..d0fbeba
+--- /dev/null
++++ b/cachelib/navy/block_cache/BigHashSr.h
+@@ -0,0 +1,132 @@
++#pragma once
++
++// BigHash on BlockCache SuperRegions (appendix; navyBigHashMode "sr[:params]").
++//
++// Nemo (bighash/NemoCache.h) keeps its Set-Groups (SG, one region each) as
++// entries of an extra BlockCache placement, so
++//   - the SSD sees only SR-sized sequential writes, RUH Update per SR and
++//     SR-unit eviction for both engines (device WAF 1 with SR = RU),
++//   - App WAF of BigHash is Nemo's (~1 / set fill) instead of 4 KiB per insert,
++//   - an evicted SG comes back to Nemo, which re-inserts the objects whose
++//     hits in this stay reach max(hmin, mu_BH + lambda) (else -> BigHash ghost),
++//   - capacity is split in two levels by the ghost gradient (P3):
++//       level 1: BigHash vs all BlockCache classes (ghost-hit bytes + w x
++//                ghost hits, per sealed SR), floor ff1 of all SRs;
++//       level 2: the existing P3 over the BlockCache classes, inside what
++//                BigHash leaves: floor(fc) = ff2 x (N - owned_BH) / N.
++//
++// params: ff=0.2/step=0.02/ffmax=0.9/w=1/move=0/win=0  (level 1, see
++// GhostGradient), lambda=0/hmin=1 (re-insertion), items=0 (sketch counters).
++
++#include <atomic>
++#include <memory>
++#include <string>
++
++#include "cachelib/navy/block_cache/CapacityPolicy.h"
++#include "cachelib/navy/block_cache/RuOtsuGhostCb.h"
++
++namespace facebook::cachelib::navy::ruogc {
++
++struct BigHashSrConfig {
++  GhostGradient::Config level1; // class 1 = BigHash, class 0 = BlockCache
++  double lambda{0}, hmin{1};
++  uint64_t items{0};
++
++  static BigHashSrConfig parse(const std::string& s) {
++    Params p(s, {"ff", "step", "ffmax", "w", "move", "win", "lambda", "hmin",
++                 "items"});
++    BigHashSrConfig c;
++    auto& g = c.level1;
++    g.fc = 1;
++    g.ff = p.num("ff", 0.2);
++    g.step = p.num("step", 0.02);
++    g.ffMax = p.num("ffmax", 0.9);
++    g.w = p.num("w", 1);
++    // slow level: plain steps, no halving (move=4 halved the floor in the
++    // first windows, before BigHash's ghost had any hits: 0.2 -> 0.012)
++    g.move = static_cast<uint32_t>(p.num("move", 0));
++    g.win = static_cast<uint64_t>(p.num("win", 0));
++    c.lambda = p.num("lambda", 0);
++    c.hmin = p.num("hmin", 1);
++    c.items = static_cast<uint64_t>(p.num("items", 0));
++    if (g.ff < 0 || !(g.ffMax > 0 && g.ffMax <= 0.99) || g.ff > g.ffMax ||
++        c.hmin < 0) {
++      throw std::invalid_argument("bighash sr: 0 <= ff <= ffmax <= 0.99, hmin >= 0");
++    }
++    return c;
++  }
++  // an object of an evicted SG stays iff its hits in this stay reach this
++  double threshold(double mu) const {
++    return mu < 0 ? hmin : std::max(hmin, mu + lambda);
++  }
++};
++
++class TwoLevelCapacityPolicy final : public CapacityPolicy {
++ public:
++  TwoLevelCapacityPolicy(const BigHashSrConfig& c,
++                         std::unique_ptr<GhostGradient> inner,
++                         Engine& e,
++                         uint16_t bigHashPlacement)
++      : l1_{c.level1}, l2_{std::move(inner)}, e_{e}, bh_{bigHashPlacement} {}
++
++  void observe(const CapacitySnapshot& s) override {
++    const uint32_t k = std::min<uint32_t>(bh_, kMaxClasses);
++    double ghB[kMaxClasses]{}, ghN[kMaxClasses]{}, bcB = 0, bcN = 0, bcEv = 0;
++    uint32_t bcSealed = 0, bcOwned = 0;
++    for (uint32_t c = 0; c < k; c++) {
++      const auto x = e_.ghost.stats(c);
++      ghB[c] = x.ghB, ghN[c] = x.ghN, bcB += x.ghB, bcN += x.ghN;
++      bcEv += x.evB;
++      bcSealed += s.sealedSRs[c];
++      bcOwned += s.ownedSRs[c];
++    }
++    const uint64_t rq = e_.reqs.load(std::memory_order_relaxed),
++                   rb = e_.reqBytes.load(std::memory_order_relaxed);
++    const auto* b = gBigHash.load(std::memory_order_acquire);
++    // level 1 starts once both engines have evicted (an empty ghost reads as
++    // "worthless"), and counts owned SRs (open + sealed): BigHash fills one SG
++    // per region slowly, so it often has 0 sealed SRs, and m = ghost / 0
++    // sealed read as 0 halved its floor down to 0 (cmp1-3: OHR -18 pt)
++    if (b != nullptr && bcEv > 0 && b->ghost.stats(0).evB > 0) {
++      const auto x = b->ghost.stats(0);
++      const double gb[2] = {bcB, x.ghB}, gn[2] = {bcN, x.ghN};
++      l1_.onPick(GhostGradient::View{rq, rb, gb, gn, 2, s.ownedSRs[bh_],
++                                     bcOwned, s.numSRs});
++    }
++    ff1_.store(l1_.ff(), std::memory_order_relaxed);
++    gs1_.store(l1_.gs(), std::memory_order_relaxed);
++    win1_.store(l1_.windows(), std::memory_order_relaxed);
++    if (l2_) {
++      const uint32_t n2 = s.numSRs - std::min(s.numSRs, s.ownedSRs[bh_]);
++      const uint32_t fc = l2_->fc(), fcN = fc < k ? s.sealedSRs[fc] : 0;
++      l2_->onPick(GhostGradient::View{rq, rb, ghB, ghN, k, fcN, bcSealed - fcN,
++                                      n2 > 0 ? n2 : 1});
++      ff2_ = l2_->ff() * n2 / s.numSRs;
++      e_.ff.store(l2_->ff(), std::memory_order_relaxed);
++    }
++  }
++  double floorFraction(uint16_t p) const override {
++    if (p == bh_) {
++      return l1_.ff();
++    }
++    return l2_ && p == l2_->fc() ? ff2_ : 0.0;
++  }
++  bool floorOnSealed() const override { return true; }
++  std::string name() const override { return "bighash_sr_two_level"; }
++  double bigHashFloor() const { return ff1_.load(std::memory_order_relaxed); }
++  double bigHashGs() const { return gs1_.load(std::memory_order_relaxed); }
++  uint64_t bigHashWindows() const {
++    return win1_.load(std::memory_order_relaxed);
++  }
++
++ private:
++  GhostGradient l1_;
++  std::unique_ptr<GhostGradient> l2_;
++  Engine& e_;
++  const uint16_t bh_;
++  double ff2_{0}; // observe/floorFraction: both under cleanRegionsMutex_
++  std::atomic<double> ff1_{0}, gs1_{0};
++  std::atomic<uint64_t> win1_{0};
++};
++
++} // namespace facebook::cachelib::navy::ruogc
+diff --git a/cachelib/navy/block_cache/BlockCache.cpp b/cachelib/navy/block_cache/BlockCache.cpp
+index 1f05403..cc04e43 100644
+--- a/cachelib/navy/block_cache/BlockCache.cpp
++++ b/cachelib/navy/block_cache/BlockCache.cpp
+@@ -144,7 +144,7 @@ void BlockCache::closePlacement(uint16_t placement) {
+ // segmented FIFO segment per placement in SuperRegion mode: SRs filled by
+ // reinsertions (II placements) hold objects that already proved hot.
+ std::vector<uint16_t> BlockCache::placementSegments(const Config& c) {
+-  std::vector<uint16_t> seg(c.numPriorities, 0);
++  std::vector<uint16_t> seg(c.totalPlacements(), 0); // foreign: segment 0
+   const uint16_t h = c.hintsEnabled() ? c.numHints() : 1;
+   for (uint16_t p = 0; p < c.numPriorities; p++) {
+     const bool reinsertPl = (c.reinsertPlacement == 2 && p == c.numPriorities - 1) ||
+@@ -170,8 +170,9 @@ BlockCache::Config& BlockCache::Config::validate() {
+   if (!placementsResolved && device != nullptr &&
+       device->numPlacementHandles() > 1) {
+     // FDP: handle 0 is BigHash's, BlockCache may use the remaining ones
+-    const uint16_t devLimit =
+-        static_cast<uint16_t>(device->numPlacementHandles() - 1);
++    const uint16_t devLimit = static_cast<uint16_t>(std::max<int>(
++        1, static_cast<int>(device->numPlacementHandles()) - 1 -
++               foreignPlacements));
+     maxPlacementIds =
+         maxPlacementIds ? std::min(maxPlacementIds, devLimit) : devLimit;
+   }
+@@ -203,10 +204,15 @@ BlockCache::Config& BlockCache::Config::validate() {
+   }
+   // every priority (placement) keeps its own open region, and an open region
+   // pins one in-mem buffer: fewer buffers than priorities deadlocks allocation
+-  if (numInMemBuffers < 2u * numPriorities) {
++  if (numInMemBuffers < 2u * totalPlacements()) {
+     XLOGF(INFO, "numInMemBuffers {} -> {} ({} priorities)", numInMemBuffers,
+-          2u * numPriorities, numPriorities);
+-    numInMemBuffers = 2u * numPriorities;
++          2u * totalPlacements(), totalPlacements());
++    numInMemBuffers = 2u * totalPlacements();
++  }
++  if (foreignPlacements > 1 || totalPlacements() > 16 ||
++      (foreignPlacements == 1 && regionsPerSuperRegion == 0)) {
++    throw std::invalid_argument(
++        "one foreign placement, <= 16 in all, SuperRegion mode only");
+   }
+   if (!device || !evictionPolicy) {
+     throw std::invalid_argument("missing required param");
+@@ -284,6 +290,7 @@ BlockCache::BlockCache(Config&& config)
+ BlockCache::BlockCache(Config&& config, ValidConfigTag)
+     : config_{serializeConfig(config)},
+       numPriorities_{config.numPriorities},
++      foreignPl_{config.foreignPlacements ? config.numPriorities : kNoForeign},
+       placementSizeThresholds_{config.placementSizeThresholds},
+       useSplitThreshold_{config.useSplitThreshold},
+       hintsEnabled_{config.hintsEnabled()},
+@@ -314,7 +321,7 @@ BlockCache::BlockCache(Config&& config, ValidConfigTag)
+                      bindThis(&BlockCache::onRegionCleanup, *this),
+                      std::move(config.evictionPolicy),
+                      config.numInMemBuffers,
+-                     config.numPriorities,
++                     config.totalPlacements(),
+                      config.inMemBufFlushRetryLimit,
+                      SuperRegionConfig{config.regionsPerSuperRegion,
+                                        config.numCleanSuperRegions,
+@@ -322,7 +329,7 @@ BlockCache::BlockCache(Config&& config, ValidConfigTag)
+                                        config.sfifoRatio,
+                                        config.sfifoHitThresholds,
+                                        config.adoptSR}},
+-      allocator_{regionManager_, config.numPriorities},
++      allocator_{regionManager_, config.totalPlacements()},
+       reinsertionPolicy_{makeReinsertionPolicy(config.reinsertionConfig)} {
+   validate(config);
+   for (uint16_t h = 0; h < 16; h++) { // identity hint -> placement
+@@ -335,7 +342,7 @@ BlockCache::BlockCache(Config&& config, ValidConfigTag)
+   }
+   const bool ghostGradient = config.capacityPolicy == "ghost_gradient";
+   if (config.placementClassifier == "otsu" || ghostGradient ||
+-      !config.reinsertCb.empty()) {
++      !config.reinsertCb.empty() || hasForeignPlacement()) {
+     ru_ = std::make_unique<ruogc::Engine>(config.ghostFrac, 64);
+     ru_->minLargeSize = config.smallItemMaxSize;
+     regionOpenT_.reset(new std::atomic<uint64_t>[config.getNumRegions()]());
+@@ -352,7 +359,22 @@ BlockCache::BlockCache(Config&& config, ValidConfigTag)
+     ruogc::gBcCapBytes.store(regionManager_.getSize());
+     ruogc::gEngine.store(ru_.get());
+   }
+-  if (!config.capacityPolicy.empty()) {
++  if (hasForeignPlacement()) {
++    // BigHash on SRs: level 1 sizes the foreign placement, level 2 (optional)
++    // is the ghost gradient over the BlockCache classes (BigHashSr.h)
++    if (!config.capacityPolicy.empty() && !ghostGradient) {
++      throw std::invalid_argument("BigHash on SRs: capacity policy must be "
++                                  "ghost_gradient or none");
++    }
++    auto p = std::make_shared<ruogc::TwoLevelCapacityPolicy>(
++        ruogc::BigHashSrConfig::parse(config.bigHashSrParams),
++        ghostGradient ? std::make_unique<ruogc::GhostGradient>(
++                            ruogc::GhostGradient::parse(config.capacityParams))
++                      : nullptr,
++        *ru_, foreignPl_);
++    twoLevel_ = p.get();
++    regionManager_.setCapacityPolicy(std::move(p));
++  } else if (!config.capacityPolicy.empty()) {
+     if (!regionManager_.superRegionMode()) {
+       throw std::invalid_argument("capacity floors need SuperRegion mode");
+     }
+@@ -727,6 +749,10 @@ uint32_t BlockCache::onRegionReclaim(RegionId rid, BufferView buffer) {
+     HashedKey hk =
+         makeHK(entryEnd - sizeof(EntryDesc) - desc.keySize, desc.keySize);
+     BufferView value{desc.valueSize, entryEnd - entrySize};
++    if (const int fe = evictForeign(rid, hk, value, end, entrySize); fe >= 0) {
++      evictionCount += fe; // a Set-Group: back to Nemo, never reinserted here
++      continue;
++    }
+ 
+     BlockCache::ReinsertionRes reinsertionRes = ReinsertionRes::kRemoved;
+     if (checksumData_ && desc.cs != checksum(value)) {
+@@ -796,6 +822,12 @@ void BlockCache::onRegionCleanup(RegionId rid, BufferView buffer) {
+       // we can safely proceed to read the next entry.
+       cleanupValueChecksumErrorCount_.inc();
+     }
++    if (const int fe = evictForeign(rid, hk, value, offset, entrySize);
++        fe >= 0) {
++      evictionCount += fe;
++      offset -= entrySize;
++      continue;
++    }
+ 
+     // remove the item
+     auto removeRes = removeItem(hk, RelAddress{rid, offset});
+@@ -816,6 +848,85 @@ void BlockCache::onRegionCleanup(RegionId rid, BufferView buffer) {
+   XDCHECK_GE(region.getNumItems(), evictionCount);
+ }
+ 
++int BlockCache::evictForeign(RegionId rid,
++                             HashedKey hk,
++                             BufferView value,
++                             uint32_t end,
++                             uint32_t entrySize) {
++  if (foreignPl_ == kNoForeign ||
++      regionManager_.getRegion(rid).getPriority() != foreignPl_) {
++    return -1;
++  }
++  // the owner forgets it first: while it is still listed there, a read finds
++  // it in the index (or gets Retry), never NotFound -> an older copy
++  if (foreignEvict_) {
++    foreignEvict_(hk, value);
++  }
++  if (!removeItem(hk, RelAddress{rid, end})) {
++    return 0;
++  }
++  usedSizeBytes_.sub(decodeSizeHint(encodeSizeHint(entrySize)));
++  foreignEvictCount_.inc();
++  return 1;
++}
++
++// BigHash on SRs: a Set-Group fills one region of the foreign placement, so
++// it goes through the same allocation, RUH Update order and flush as any entry
++Status BlockCache::insertForeign(HashedKey hk, BufferView value) {
++  const uint32_t size = serializedSize(hk.key().size(), value.size());
++  if (!hasForeignPlacement() || size > regionSize_ || size > kMaxItemSize) {
++    return Status::Rejected;
++  }
++  auto [desc, slotSize, addr] =
++      allocator_.allocate(size, foreignPl_, true /* canWait */);
++  if (desc.status() == OpenStatus::Retry) {
++    return Status::Retry; // no clean region yet (reclaim is running)
++  }
++  if (desc.status() != OpenStatus::Ready) {
++    allocErrorCount_.inc();
++    return Status::Rejected;
++  }
++  noteWrite(addr);
++  const auto status = writeEntry(addr, slotSize, hk, value);
++  if (status == Status::Ok) {
++    index_.insert(hk.keyHash(), encodeRelAddress(addr.add(slotSize)),
++                  encodeSizeHint(slotSize));
++    usedSizeBytes_.add(decodeSizeHint(encodeSizeHint(slotSize)));
++    placementBytes_[std::min<uint16_t>(foreignPl_, 15)].add(slotSize);
++    foreignInsertCount_.inc();
++  }
++  allocator_.close(std::move(desc));
++  return status;
++}
++
++Status BlockCache::readForeign(
++    HashedKey hk, uint32_t vsz, uint64_t off, uint32_t len, Buffer& out) {
++  const auto seqNumber = regionManager_.getSeqNumber();
++  const auto lr = index_.peek(hk.keyHash());
++  if (!lr.found()) {
++    return Status::NotFound;
++  }
++  const auto addrEnd = decodeRelAddress(lr.address());
++  const uint32_t entrySize = serializedSize(hk.key().size(), vsz);
++  if (addrEnd.offset() < entrySize || off + len > vsz) {
++    return Status::NotFound;
++  }
++  RegionDescriptor desc = regionManager_.openForRead(addrEnd.rid(), seqNumber);
++  if (desc.status() != OpenStatus::Ready) {
++    return Status::Retry;
++  }
++  // the value starts the entry (see the layout above index_)
++  out = regionManager_.read(
++      desc,
++      RelAddress{addrEnd.rid(),
++                 static_cast<uint32_t>(addrEnd.offset() - entrySize + off)},
++      len);
++  // no touch(): SGs must leave oldest first (an older SG outliving a newer
++  // one would expose stale copies), so an LRU key must not reorder them
++  regionManager_.close(std::move(desc));
++  return out.size() == len ? Status::Ok : Status::DeviceError;
++}
++
+ bool BlockCache::removeItem(HashedKey hk, RelAddress currAddr) {
+   if (index_.removeIfMatch(hk.keyHash(), encodeRelAddress(currAddr))) {
+     return true;
+@@ -1256,6 +1367,15 @@ void BlockCache::getCounters(const CounterVisitor& visitor) const {
+     if (ghostGradient_ != nullptr) {
+       visitor("navy_bc_ff", ru_->ff.load(std::memory_order_relaxed));
+     }
++    if (twoLevel_ != nullptr) { // BigHash on SRs
++      visitor("navy_bc_ff", ru_->ff.load(std::memory_order_relaxed));
++      visitor("navy_bhsr_floor", twoLevel_->bigHashFloor());
++      visitor("navy_bhsr_gs", twoLevel_->bigHashGs());
++      visitor("navy_bhsr_windows", twoLevel_->bigHashWindows());
++      visitor("navy_bhsr_srs", regionManager_.ownedSRs(foreignPl_));
++      visitor("navy_bhsr_sg_writes", foreignInsertCount_.get());
++      visitor("navy_bhsr_sg_evictions", foreignEvictCount_.get());
++    }
+     for (uint16_t c = 0; c < std::min<uint16_t>(numPriorities_, 16); c++) {
+       const auto x = ru_->ghost.stats(c);
+       visitor(folly::sformat("navy_bc_ghost_hit_bytes_{}", c), x.ghB);
+diff --git a/cachelib/navy/block_cache/BlockCache.h b/cachelib/navy/block_cache/BlockCache.h
+index 4ec13a5..407fc38 100644
+--- a/cachelib/navy/block_cache/BlockCache.h
++++ b/cachelib/navy/block_cache/BlockCache.h
+@@ -20,6 +20,7 @@
+ #include <atomic>
+ #include <chrono>
+ #include <condition_variable>
++#include <functional>
+ #include <mutex>
+ #include <memory>
+ #include <stdexcept>
+@@ -34,6 +35,7 @@
+ #include "cachelib/navy/block_cache/Index.h"
+ #include "cachelib/navy/block_cache/PercentageReinsertionPolicy.h"
+ #include "cachelib/navy/block_cache/RegionManager.h"
++#include "cachelib/navy/block_cache/BigHashSr.h"
+ #include "cachelib/navy/block_cache/RuOtsuGhostCb.h"
+ #include "cachelib/navy/block_cache/SplitThreshold.h"
+ #include "cachelib/navy/common/ObjectInfo.h"
+@@ -133,6 +135,12 @@ class BlockCache final : public Engine {
+     std::string reinsertCb;
+     double ghostFrac{0.05};
+     uint64_t smallItemMaxSize{0};
++    // BigHash on SRs (BigHashSr.h): placements after the BlockCache ones,
++    // filled only through insertForeign (one Set-Group per entry), never
++    // reinserted; their capacity comes from the two-level ghost gradient
++    uint16_t foreignPlacements{0};
++    std::string bigHashSrParams;
++    uint16_t totalPlacements() const { return numPriorities + foreignPlacements; }
+ 
+     bool twoSizeClasses() const {
+       return useSplitThreshold || placementClassifier == "otsu";
+@@ -206,6 +214,21 @@ class BlockCache final : public Engine {
+     return regionManager_.ownedSRs(placement);
+   }
+ 
++  // ---- BigHash on SRs (BigHashSr.h). The foreign placement holds entries of
++  // another engine (Nemo Set-Groups): written like any entry (SR = RU, RUH
++  // Update, Trim), read in parts, and handed back to the owner on reclaim.
++  bool hasForeignPlacement() const { return foreignPl_ < kNoForeign; }
++  Status insertForeign(HashedKey hk, BufferView value);
++  // [off, off + len) of foreign entry hk whose value is vsz bytes: Ok,
++  // NotFound (gone), Retry (its region is being reclaimed)
++  Status readForeign(HashedKey hk, uint32_t vsz, uint64_t off, uint32_t len,
++                     Buffer& out);
++  // called once per foreign entry that leaves (reclaim thread, no BlockCache
++  // lock held); must not wait for a foreign insert
++  void setForeignEvict(std::function<void(HashedKey, BufferView)> cb) {
++    foreignEvict_ = std::move(cb);
++  }
++
+   // Checks if the key could exist in block cache. This can be used as a
+   // pre-check to optimize cache lookups to avoid calling lookup in an async IO
+   // environment.
+@@ -461,6 +484,14 @@ class BlockCache final : public Engine {
+ 
+   const serialization::BlockCacheConfig config_;
+   const uint16_t numPriorities_{};
++  static constexpr uint16_t kNoForeign = 0xFFFF;
++  const uint16_t foreignPl_{kNoForeign}; // = numPriorities_ when present
++  std::function<void(HashedKey, BufferView)> foreignEvict_;
++  mutable AtomicCounter foreignInsertCount_, foreignEvictCount_;
++  // an entry of region rid leaves: -1 not foreign; else it went back to its
++  // owner (foreignEvict_) and the result is 1 if it was the live copy
++  int evictForeign(RegionId rid, HashedKey hk, BufferView value, uint32_t end,
++                   uint32_t entrySize);
+ 
+   // placement extensions (see Config)
+   const std::vector<uint64_t> placementSizeThresholds_;
+@@ -473,6 +504,7 @@ class BlockCache final : public Engine {
+   // first write (residence of an evicted object, R6-2)
+   std::unique_ptr<ruogc::Engine> ru_;
+   const ruogc::GhostGradientCapacityPolicy* ghostGradient_{nullptr};
++  const ruogc::TwoLevelCapacityPolicy* twoLevel_{nullptr}; // BigHashSr.h
+   std::unique_ptr<std::atomic<uint64_t>[]> regionOpenT_;
+   void noteWrite(RelAddress addr) {
+     if (ru_ && addr.offset() == 0) {
+diff --git a/cachelib/navy/block_cache/RuOtsuGhostCb.h b/cachelib/navy/block_cache/RuOtsuGhostCb.h
+index 280e147..3761ad9 100644
+--- a/cachelib/navy/block_cache/RuOtsuGhostCb.h
++++ b/cachelib/navy/block_cache/RuOtsuGhostCb.h
+@@ -773,7 +773,7 @@ struct BigHashEngine {
+       : ghost{gfrac, 64}, sketch{sketchCounters}, cap{capBytes} {}
+   EvictGhost ghost;
+   HitSketch sketch;
+-  const uint64_t cap;
++  std::atomic<uint64_t> cap; // BigHash on SRs: live Set-Groups x SG size
+   std::atomic<uint64_t> insertedBytes{0}, sinceHalve{0}, keptAboveMu{0};
+ 
+   // < 0: nothing to compare with yet (plain FIFO)
+@@ -783,7 +783,8 @@ struct BigHashEngine {
+   }
+   void onInsert(uint64_t bytes) {
+     insertedBytes.fetch_add(bytes, std::memory_order_relaxed);
+-    if (sinceHalve.fetch_add(bytes, std::memory_order_relaxed) + bytes >= cap) {
++    if (sinceHalve.fetch_add(bytes, std::memory_order_relaxed) + bytes >=
++        cap.load(std::memory_order_relaxed)) {
+       sinceHalve.store(0, std::memory_order_relaxed);
+       sketch.halve();
+     }
+@@ -795,7 +796,8 @@ struct BigHashEngine {
+     const uint64_t t = gClock.load(std::memory_order_relaxed);
+     const uint64_t in = insertedBytes.load(std::memory_order_relaxed);
+     const uint64_t res =
+-        in ? static_cast<uint64_t>(static_cast<double>(cap) *
++        in ? static_cast<uint64_t>(static_cast<double>(
++                                       cap.load(std::memory_order_relaxed)) *
+                                    static_cast<double>(t) /
+                                    static_cast<double>(in))
+            : 0;
+diff --git a/cachelib/navy/common/RuConfig.h b/cachelib/navy/common/RuConfig.h
+index 962d118..d930d94 100644
+--- a/cachelib/navy/common/RuConfig.h
++++ b/cachelib/navy/common/RuConfig.h
+@@ -48,7 +48,11 @@ struct RuConfig {
+   uint16_t numPriorities{0};
+   // BigHash engine: 0 in-place (original), 1 log-structured (RU-aligned,
+   // needs SuperRegions), 2 Nemo (Set-Groups, see bighash/NemoCache.h)
++  // 3 = Nemo on BlockCache SuperRegions (block_cache/BigHashSr.h): each
++  // Set-Group is one BlockCache entry of an extra placement, capacity shared
++  // with the BlockCache classes (two-level ghost gradient, bigHashSrParams)
+   uint8_t bigHashMode{0};
++  std::string bigHashSrParams; // "ff=0.2/step=0.02/w=1/lambda=0/..."
+   uint64_t nemoSetGroupSize{64ull << 20};
+   uint32_t nemoFlushThreshold{0}; // 0 = setsPerSG / 2 (sweep: fill 70%)
+   double nemoHotFraction{0.3};

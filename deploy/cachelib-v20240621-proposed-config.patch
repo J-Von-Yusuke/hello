@@ -1,0 +1,266 @@
+diff --git a/cachelib/cachebench/util/CacheConfig.cpp b/cachelib/cachebench/util/CacheConfig.cpp
+index 90ba7a5..077bacd 100644
+--- a/cachelib/cachebench/util/CacheConfig.cpp
++++ b/cachelib/cachebench/util/CacheConfig.cpp
+@@ -20,10 +20,211 @@
+ #include "cachelib/allocator/LruTailAgeStrategy.h"
+ #include "cachelib/allocator/RandomStrategy.h"
+ 
++#include <folly/json.h>
++#include <folly/logging/xlog.h>
++
++#include <algorithm>
++#include <map>
++
+ namespace facebook {
+ namespace cachelib {
+ namespace cachebench {
+-CacheConfig::CacheConfig(const folly::dynamic& configJson) {
++namespace {
++// "proposed": the proposed method's sub-configs, grouped by role, as plain JSON.
++//   "proposed": {
++//     "superRegion": {"sizeMB": 1024, "clean": 2, "adopt": true, "ruhUpdate": true,
++//                     "trimOnReclaim": false, "fromDevice": true},
++//     "classifier":  {"type": "otsu", "bins": 1, "recalc": 100000, "hold": 4, "band": 2},
++//     "capacity":    {"policy": "ghost_gradient", "ff": 0.2, "step": 0.02, "w": 0,
++//                     "ghostFrac": 0.05, "floors": [0, 0.9]},
++//     "reinsertion": {"placement": "pi", "cb": {"lambda": 0, "base": "marg"}},
++//     "admission":   {"min": 1, "ghost": 1, "fill": 0, "bigHash": {"gens": 4}},
++//     "bigHash":     {"mode": "sr", "w": 0, "cb": {"items": 1000}}
++//   }
++// capacity (ghost_gradient) needs classifier; bigHash needs navyBigHashSizePct > 0. A group that is written is ON, with the defaults of whatever keys it leaves out (classifier:
++// otsu, capacity: ghost_gradient, reinsertion: the cb, admission: the DRAM sieve); one that is
++// not written is off. Each group is expanded into the flat keys (navyOtsuParams "k=v/k=v", ...) before
++// they are read; a flat key written next to it for the same setting is an error.
++// Unknown groups and keys are errors (the keys of the "k=v" groups are checked
++// by their parsers when Navy is built).
++using Kv = std::map<std::string, std::string>;
++
++std::string scalar(const std::string& where, const folly::dynamic& v) {
++  if (v.isBool()) {
++    return v.asBool() ? "1" : "0";
++  }
++  if (v.isInt()) {
++    return folly::to<std::string>(v.asInt());
++  }
++  if (v.isDouble()) {
++    return folly::to<std::string>(v.asDouble());
++  }
++  if (v.isString()) {
++    return v.asString();
++  }
++  throw std::invalid_argument(
++      folly::sformat("proposed.{}: expected a number, bool or string", where));
++}
++
++// "k=v/k=v" of the keys of group g that are not in skip
++std::string params(const std::string& name,
++                   const folly::dynamic& g,
++                   std::initializer_list<const char*> skip) {
++  Kv m;
++  for (const auto& [k, v] : g.items()) {
++    const auto key = k.asString();
++    if (std::none_of(skip.begin(), skip.end(),
++                     [&](const char* s) { return key == s; })) {
++      m[key] = scalar(name + "." + key, v);
++    }
++  }
++  std::string s;
++  for (const auto& [k, v] : m) {
++    s += (s.empty() ? "" : "/") + k + "=" + v;
++  }
++  return s;
++}
++
++// "cb" of a group: true | "on" | {params} -> the value of the flat key
++std::string cbSpec(const std::string& name, const folly::dynamic& v) {
++  if (v.isObject()) {
++    const auto s = params(name, v, {});
++    return s.empty() ? "on" : s;
++  }
++  if (v.isBool()) {
++    return v.asBool() ? "on" : "";
++  }
++  return scalar(name, v);
++}
++
++folly::dynamic expandProposed(const folly::dynamic& in) {
++  if (!in.isObject() || !in.count("proposed")) {
++    return in;
++  }
++  const auto& p = in.at("proposed");
++  if (!p.isObject()) {
++    throw std::invalid_argument("proposed: expected an object of groups");
++  }
++  folly::dynamic out = in;
++  out.erase("proposed");
++  std::string log;
++  // BigHash settings do nothing when BigHash has no cache area
++  const bool hasBigHash = in.count("navyBigHashSizePct") &&
++                          in.at("navyBigHashSizePct").isNumber() &&
++                          in.at("navyBigHashSizePct").asDouble() > 0;
++  auto needBigHash = [&](const char* what) {
++    if (!hasBigHash) {
++      throw std::invalid_argument(folly::sformat(
++          "{} needs navyBigHashSizePct > 0: BigHash has no cache area, so "
++          "this setting would do nothing",
++          what));
++    }
++  };
++  auto put = [&](const std::string& flat, folly::dynamic v) {
++    if (in.count(flat)) {
++      throw std::invalid_argument(folly::sformat(
++          "{} is set both in \"proposed\" and as a flat key; use one", flat));
++    }
++    if (v.isString() && v.asString().empty()) {
++      return;
++    }
++    log += folly::sformat(" {}={}", flat, v.isString() ? v.asString() : folly::toJson(v));
++    out[flat] = std::move(v);
++  };
++  auto direct = [&](const std::string& name, const folly::dynamic& g,
++                    const std::map<std::string, std::string>& keys) {
++    for (const auto& [k, v] : g.items()) {
++      auto it = keys.find(k.asString());
++      if (it == keys.end()) {
++        throw std::invalid_argument(
++            folly::sformat("proposed.{}: unknown key {}", name, k.asString()));
++      }
++      put(it->second, v);
++    }
++  };
++  for (const auto& [gk, g] : p.items()) {
++    const auto name = gk.asString();
++    if (!g.isObject()) {
++      throw std::invalid_argument(
++          folly::sformat("proposed.{}: expected an object", name));
++    }
++    if (name == "superRegion") {
++      direct(name, g,
++             {{"sizeMB", "navySuperRegionSizeMB"},
++              {"clean", "navyCleanSuperRegions"},
++              {"adopt", "navyAdoptSR"},
++              {"ruhUpdate", "navyRuhUpdate"},
++              {"trimOnReclaim", "navyTrimOnReclaim"},
++              {"fromDevice", "navySuperRegionFromDevice"}});
++    } else if (name == "classifier") {
++      put("navyPlacementClassifier", g.count("type") ? g.at("type").asString() : "otsu");
++      put("navyOtsuParams", params(name, g, {"type"}));
++    } else if (name == "capacity") {
++      const std::string policy =
++          g.count("policy") ? g.at("policy").asString() : "ghost_gradient";
++      // ghost_gradient moves capacity between the size classes: without a
++      // classifier (or static size thresholds) there is only one class
++      if (policy == "ghost_gradient" && !p.count("classifier") &&
++          !in.count("navyPlacementClassifier") &&
++          !in.count("navyPlacementSizeThresholds")) {
++        throw std::invalid_argument(
++            "proposed.capacity (ghost_gradient) needs proposed.classifier: it "
++            "divides the capacity between the classes");
++      }
++      put("navyCapacityPolicy", policy);
++      if (g.count("floors")) {
++        put("navyPlacementCapacityFloors", g.at("floors"));
++      }
++      if (g.count("ghostFrac")) {
++        put("navyGhostFrac", g.at("ghostFrac"));
++      }
++      put("navyCapacityParams", params(name, g, {"policy", "floors", "ghostFrac"}));
++    } else if (name == "reinsertion") {
++      for (const auto& [k, v] : g.items()) {
++        if (k.asString() != "placement" && k.asString() != "cb") {
++          throw std::invalid_argument(folly::sformat(
++              "proposed.reinsertion: unknown key {} (placement, cb)", k.asString()));
++        }
++      }
++      if (g.count("placement")) {
++        put("navyReinsertPlacement", g.at("placement").asString());
++      }
++      // the group is the proposed reinsertion: its cb is on unless "cb": false
++      put("navyReinsertionCb", g.count("cb") ? cbSpec(name + ".cb", g.at("cb")) : "on");
++    } else if (name == "admission") {
++      if (g.count("bigHash")) {
++        needBigHash("proposed.admission.bigHash");
++        if (!g.at("bigHash").isObject()) {
++          throw std::invalid_argument("proposed.admission.bigHash: expected an object");
++        }
++        put("nvmAdmissionDramBigHash", params(name + ".bigHash", g.at("bigHash"), {}));
++      }
++      const auto ps = params(name, g, {"bigHash"});
++      put("nvmAdmissionDram", ps.empty() ? "on" : ps);
++    } else if (name == "bigHash") {
++      needBigHash("proposed.bigHash");
++      const auto ps = params(name, g, {"mode", "cb"});
++      if (g.count("mode")) {
++        put("navyBigHashMode", g.at("mode").asString() + (ps.empty() ? "" : ":" + ps));
++      } else if (!ps.empty()) {
++        throw std::invalid_argument("proposed.bigHash: parameters need a \"mode\"");
++      }
++      if (g.count("cb")) {
++        put("navyBigHashCb", cbSpec(name + ".cb", g.at("cb")));
++      }
++    } else {
++      throw std::invalid_argument(folly::sformat(
++          "proposed: unknown group {} (superRegion, classifier, capacity, "
++          "reinsertion, admission, bigHash)", name));
++    }
++  }
++  XLOG(INFO) << "proposed config expanded to:" << log;
++  return out;
++}
++} // namespace
++
++CacheConfig::CacheConfig(const folly::dynamic& rawJson) {
++  const folly::dynamic configJson = expandProposed(rawJson);
+   JSONSetVal(configJson, allocator);
+   JSONSetVal(configJson, cacheDir);
+   JSONSetVal(configJson, cacheSizeMB);
+diff --git a/cachelib/cachebench/util/CacheConfig.h b/cachelib/cachebench/util/CacheConfig.h
+index dee671c..ba860f2 100644
+--- a/cachelib/cachebench/util/CacheConfig.h
++++ b/cachelib/cachebench/util/CacheConfig.h
+@@ -253,7 +253,7 @@ struct CacheConfig : public JSONConfig {
+   std::string navyReinsertionCb{};     // "on" | "lambda=0/eps=0.02/..."
+   std::string navyBigHashCb{};         // in-place cb: "on" | "items=N"
+   double navyGhostFrac{0.05};          // ghost window / mean residence
+-  // DRAM sieve (P5): "min=1/ghost=0.9/fill=1"; BlockCache uses an exact
++  // DRAM sieve (P5): "on" | "min=1/ghost=1/fill=0" (the defaults); BlockCache uses an exact
+   // ghost, BigHash Bloom generations (override: nvmAdmissionDramBigHash,
+   // "gens=4/items=N")
+   std::string nvmAdmissionDram{};
+diff --git a/cachelib/navy/block_cache/RuOtsuGhostCb.h b/cachelib/navy/block_cache/RuOtsuGhostCb.h
+index 41146fe..63e7d68 100644
+--- a/cachelib/navy/block_cache/RuOtsuGhostCb.h
++++ b/cachelib/navy/block_cache/RuOtsuGhostCb.h
+@@ -562,7 +562,7 @@ inline std::atomic<uint64_t> gBcCapBytes{0};
+ // ---------------------------------------------------------------- P5 + G2
+ // admit/basic.c accept(), A_DRAM: an object leaving DRAM is written to the
+ // engine only if it was hit at least `min` times in DRAM, or the engine has
+-// never evicted (fill=1), or it is in the ghost of refused objects (G2:
++// never evicted (fill=1; default 0), or it is in the ghost of refused objects (G2:
+ // refused (id, size) kept FIFO until their sizes sum to ghost x capacity).
+ // bloomGens > 0 replaces the exact G2 by rotating Bloom filters (BigHash,
+ // where the exact table would not fit in DRAM): generation i remembers
+@@ -572,17 +572,17 @@ class DramAdmit {
+  public:
+   struct Config {
+     uint32_t min{1};
+-    double ghost{0};
+-    bool fill{true};
++    double ghost{1}; // G2 holds as many bytes as the engine's capacity
++    bool fill{false};
+     uint32_t bloomGens{0};
+     uint64_t bloomItems{1u << 22};
+   };
+   static Config parse(const std::string& s) {
+-    Params p(s, {"min", "ghost", "fill", "gens", "items"});
++    Params p(s == "on" ? "" : s, {"min", "ghost", "fill", "gens", "items"}); // "on" = all defaults
+     Config c;
+     c.min = static_cast<uint32_t>(p.num("min", 1));
+-    c.ghost = p.num("ghost", 0);
+-    c.fill = p.num("fill", 1) != 0;
++    c.ghost = p.num("ghost", 1);
++    c.fill = p.num("fill", 0) != 0;
+     c.bloomGens = static_cast<uint32_t>(p.num("gens", 0));
+     c.bloomItems = static_cast<uint64_t>(p.num("items", 1u << 22));
+     if (!(c.ghost >= 0) || (c.bloomGens && c.bloomItems == 0)) {

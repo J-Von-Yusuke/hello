@@ -1,0 +1,32 @@
+{
+  "cache_config": {
+    "cacheSizeMB": 4096,
+    "nvmCacheSizeMB": 15360,
+    "nvmCachePaths": ["/dev/nvme0n1"],
+    "navyRegionSizeMB": 16,
+    "navyBigHashSizePct": 0,
+    "navyCleanRegions": 3,
+    "navyCleanRegionThreads": 4,
+    "navyNumInmemBuffers": 8,
+
+    "proposed": {
+      "superRegion": { "sizeMB": 1024, "clean": 2, "adopt": true },
+      "classifier":  { "type": "otsu", "bins": 1, "recalc": 100000, "hold": 4, "band": 2 },
+      "capacity":    { "policy": "ghost_gradient", "step": 0.02, "w": 0, "ghostFrac": 0.05 },
+      "reinsertion": { "placement": "pi", "cb": { "lambda": 0, "base": "marg" } }
+    }
+  },
+  "test_config": {
+    "generator": "online",
+    "numOps": 1000000000000,
+    "numThreads": 16,
+    "numKeys": 1000000,
+    "keySizeRange": [16, 32],
+    "keySizeRangeProbability": [1.0],
+    "valSizeRange": [100, 800, 4000, 30000, 200000],
+    "valSizeRangeProbability": [0.3, 0.35, 0.3, 0.05],
+    "getRatio": 0.8,
+    "setRatio": 0.2,
+    "enableLookaside": true
+  }
+}

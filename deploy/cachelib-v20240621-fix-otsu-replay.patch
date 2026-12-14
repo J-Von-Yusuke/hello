@@ -1,0 +1,179 @@
+diff --git a/cachelib/cachebench/workload/BlockChunkCache.h b/cachelib/cachebench/workload/BlockChunkCache.h
+index 5ee43f5..a7bb447 100644
+--- a/cachelib/cachebench/workload/BlockChunkCache.h
++++ b/cachelib/cachebench/workload/BlockChunkCache.h
+@@ -216,6 +216,9 @@ struct BlockReqWrapper {
+   // Whether this trace was a hit. For the cases that we know whether a trace
+   // was a hit, we use this to calculate the hit rate as a benchmark.
+   const folly::Optional<bool> isHit;
++  // ops handed out so far (getReq), to tell the SET that follows the first
++  // chunk's miss
++  uint32_t opsServed{0};
+   // Tracker to record the start/end of request. Initialize it at the
+   // start of request processing.
+   std::unique_ptr<util::LatencyTracker> latencyTracker_;
+diff --git a/cachelib/cachebench/workload/BlockChunkReplayGenerator.cpp b/cachelib/cachebench/workload/BlockChunkReplayGenerator.cpp
+index ae29bf5..dd96bb8 100644
+--- a/cachelib/cachebench/workload/BlockChunkReplayGenerator.cpp
++++ b/cachelib/cachebench/workload/BlockChunkReplayGenerator.cpp
+@@ -58,7 +58,14 @@ const Request& BlockChunkReplayGenerator::getReq(
+   }
+   // request stats: the last chunk is only known after the op (processReq),
+   // so the request closes when the next one starts
+-  reqWrapper->req.isRep = isNewReq;
++  // ObjectInfo for Navy (ru-otsu-ghost-cb): the object is the block, and its
++  // first chunk is rep also on the SET that follows its miss (same requestId)
++  reqWrapper->req.origSize = static_cast<uint32_t>(std::min<uint64_t>(
++      blockCacheAdapter_.getBlockSize(), UINT32_MAX));
++  reqWrapper->req.isRep =
++      isNewReq ||
++      (reqWrapper->opsServed == 1 && reqWrapper->req.getOp() == OpType::kSet);
++  ++reqWrapper->opsServed;
+   reqWrapper->req.isLast = false;
+ 
+   return reqWrapper->req;
+diff --git a/cachelib/cachebench/workload/PieceWiseCache.h b/cachelib/cachebench/workload/PieceWiseCache.h
+index 8399301..ec5c2e9 100644
+--- a/cachelib/cachebench/workload/PieceWiseCache.h
++++ b/cachelib/cachebench/workload/PieceWiseCache.h
+@@ -280,6 +280,9 @@ struct PieceWiseReqWrapper {
+   // Whether this trace was a hit. For the cases that we know whether a trace
+   // was a hit, we use this to calculate the hit rate as a benchmark.
+   const folly::Optional<bool> isHit;
++  // ops handed out so far (getReq), to tell the SET that follows the first
++  // piece's miss
++  uint32_t opsServed{0};
+ 
+   // Tracker to record the start/end of request. Initialize it at the
+   // start of request processing.
+diff --git a/cachelib/cachebench/workload/PieceWiseReplayGenerator.cpp b/cachelib/cachebench/workload/PieceWiseReplayGenerator.cpp
+index 85bae44..4e57c01 100644
+--- a/cachelib/cachebench/workload/PieceWiseReplayGenerator.cpp
++++ b/cachelib/cachebench/workload/PieceWiseReplayGenerator.cpp
+@@ -17,6 +17,7 @@
+ #include "cachelib/cachebench/workload/PieceWiseReplayGenerator.h"
+ 
+ #include "cachelib/cachebench/util/Exceptions.h"
++#include <algorithm>
+ #include "folly/String.h"
+ 
+ namespace {
+@@ -59,7 +60,16 @@ const Request& PieceWiseReplayGenerator::getReq(
+   }
+   // request stats: the last piece is only known after the op, so the
+   // request closes when the next one starts
+-  reqWrapper->req.isRep = isNewReq;
++  // ObjectInfo for Navy (ru-otsu-ghost-cb): origSize is the object size before
++  // it is cut into pieces; isRep marks the first piece (the object) also on the
++  // SET that follows its miss. That SET has the same requestId (not isNewReq),
++  // so no item was rep, Navy saw no admission and Otsu's tau stayed -1.
++  reqWrapper->req.origSize = static_cast<uint32_t>(std::min<size_t>(
++      reqWrapper->fullObjectSize + reqWrapper->headerSize, UINT32_MAX));
++  reqWrapper->req.isRep =
++      isNewReq ||
++      (reqWrapper->opsServed == 1 && reqWrapper->req.getOp() == OpType::kSet);
++  ++reqWrapper->opsServed;
+   reqWrapper->req.isLast = false;
+ 
+   return reqWrapper->req;
+diff --git a/cachelib/navy/block_cache/BlockCache.cpp b/cachelib/navy/block_cache/BlockCache.cpp
+index 8be2ce9..90d8ef5 100644
+--- a/cachelib/navy/block_cache/BlockCache.cpp
++++ b/cachelib/navy/block_cache/BlockCache.cpp
+@@ -1361,6 +1361,19 @@ void BlockCache::getCounters(const CounterVisitor& visitor) const {
+   if (ru_) {
+     visitor("navy_bc_ru_clock", ruogc::gClock.load(std::memory_order_relaxed));
+     visitor("navy_bc_ghost_entries", ru_->ghost.entries());
++    if (ru_->otsu) { // why tau stays -1 (see Otsu::admits)
++      visitor("navy_bc_otsu_admits", ru_->otsu->admits());
++      visitor("navy_bc_otsu_recalcs", ru_->otsu->recalcs());
++      visitor("navy_bc_otsu_nosplits", ru_->otsu->noSplits());
++      visitor("navy_bc_otsu_adm_bins", ru_->otsu->admBins());
++      visitor("navy_bc_otsu_req_bins", ru_->otsu->reqBins());
++      visitor("navy_bc_otsu_adm_bytes", ru_->otsu->admBytes());
++      visitor("navy_bc_otsu_req_bytes", ru_->otsu->reqBytes());
++    }
++    if (ghostGradient_ != nullptr) { // GhostGradient: smoothed gradient, mean floor
++      visitor("navy_bc_gs", ru_->gs.load(std::memory_order_relaxed));
++      visitor("navy_bc_ff_mean", ru_->ffMean.load(std::memory_order_relaxed));
++    }
+     if (ru_->otsu) {
+       visitor("navy_bc_tau", ru_->otsu->tau());
+       visitor("navy_bc_tau_changes", ru_->otsu->changes());
+diff --git a/cachelib/navy/block_cache/RuOtsuGhostCb.h b/cachelib/navy/block_cache/RuOtsuGhostCb.h
+index 3761ad9..41146fe 100644
+--- a/cachelib/navy/block_cache/RuOtsuGhostCb.h
++++ b/cachelib/navy/block_cache/RuOtsuGhostCb.h
+@@ -164,14 +164,36 @@ class Otsu {
+     return size > std::max<uint64_t>(static_cast<uint64_t>(t), minTau);
+   }
+   uint32_t changes() const { return nchg_.load(std::memory_order_relaxed); }
++  // diagnostics for tau == -1: admissions seen, recomputes, recomputes that found
++  // no split, and the size bins / bytes of the admitted (A) and requested (Q) sides.
++  // A split needs >= 2 admitted bins, and requested bytes in them (else v = 0).
++  uint64_t admits() const { return nobs_.load(std::memory_order_relaxed); }
++  uint64_t recalcs() const { return nrecalc_.load(std::memory_order_relaxed); }
++  uint64_t noSplits() const { return nnosplit_.load(std::memory_order_relaxed); }
++  uint64_t admBytes() const { return sum(A_); }
++  uint64_t reqBytes() const { return sum(Q_); }
++  uint32_t admBins() const { return used(A_); }
++  uint32_t reqBins() const { return used(Q_); }
+ 
+  private:
++  using Hist = std::array<std::atomic<uint64_t>, kNB>;
++  static uint64_t sum(const Hist& h) {
++    uint64_t t = 0;
++    for (const auto& x : h) t += x.load(std::memory_order_relaxed);
++    return t;
++  }
++  static uint32_t used(const Hist& h) {
++    uint32_t n = 0;
++    for (const auto& x : h) n += x.load(std::memory_order_relaxed) > 0;
++    return n;
++  }
+   int bin(uint64_t s) const { // ot_bin
+     int b = static_cast<int>(
+         std::floor(std::log2(static_cast<double>(s ? s : 1)) * c_.bins));
+     return b < 0 ? 0 : b >= kNB ? kNB - 1 : b;
+   }
+   void recompute() { // ot_recompute, logreq branch
++    nrecalc_.fetch_add(1, std::memory_order_relaxed);
+     double A[kNB], Q[kNB], At = 0, wv = 0;
+     for (int b = 0; b < kNB; b++) {
+       A[b] = static_cast<double>(A_[b].load(std::memory_order_relaxed));
+@@ -195,6 +217,7 @@ class Otsu {
+       double d = sv / s - (wv - sv) / L, sc = (s / At) * (L / At) * d * d;
+       if (sc > bestsc) bestsc = sc, best = k;
+     }
++    if (best < 0) nnosplit_.fetch_add(1, std::memory_order_relaxed);
+     set(best < 0 ? -1
+                  : static_cast<int64_t>(std::ceil(std::exp2(
+                        static_cast<double>(best) / c_.bins))) -
+@@ -224,8 +247,8 @@ class Otsu {
+   }
+ 
+   const Config c_;
+-  std::array<std::atomic<uint64_t>, kNB> A_{}, Q_{};
+-  std::atomic<uint64_t> nobs_{0};
++  Hist A_{}, Q_{};
++  std::atomic<uint64_t> nobs_{0}, nrecalc_{0}, nnosplit_{0};
+   std::atomic<int64_t> tau_{-1};
+   std::atomic<uint32_t> nchg_{0};
+   std::mutex mu_;
+@@ -708,6 +731,7 @@ struct Engine {
+   std::unique_ptr<CbReinsert> cb;
+   uint64_t minLargeSize{0}; // smallItemMaxSize: below goes to BigHash
+   std::atomic<double> ff{0}; // GhostGradient's floor (for counters)
++  std::atomic<double> gs{0}, ffMean{0}; // its smoothed gradient, mean floor
+ };
+ 
+ // R8-7: per-object hit estimate for BigHash, whose buckets keep no hit
+@@ -853,6 +877,8 @@ class GhostGradientCapacityPolicy final : public CapacityPolicy {
+                                    e_.reqBytes.load(std::memory_order_relaxed),
+                                    ghB, ghN, k, fcN, other, s.numSRs});
+     e_.ff.store(gg_.ff(), std::memory_order_relaxed);
++    e_.gs.store(gg_.gs(), std::memory_order_relaxed);
++    e_.ffMean.store(gg_.ffMean(), std::memory_order_relaxed);
+   }
+   double floorFraction(uint16_t p) const override {
+     return p == gg_.fc() ? gg_.ff() : 0.0;

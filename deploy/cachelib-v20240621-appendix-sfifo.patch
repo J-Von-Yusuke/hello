@@ -1,0 +1,223 @@
+diff --git a/cachelib/cachebench/cache/Cache.h b/cachelib/cachebench/cache/Cache.h
+index e091dd3..c627be9 100644
+--- a/cachelib/cachebench/cache/Cache.h
++++ b/cachelib/cachebench/cache/Cache.h
+@@ -764,6 +764,7 @@ Cache<Allocator>::Cache(const CacheConfig& config,
+       }
+       ru.capacityFloors = config_.navyPlacementCapacityFloors;
+       ru.sfifoHitThresholds = config_.navySfifoReinsertHitThresholds;
++      ru.sfifoSrReinsPct = config_.navySfifoSrReinsertPct;
+       ru.superRegionFromDevice = config_.navySuperRegionFromDevice;
+       ru.trimOnReclaim = config_.navyTrimOnReclaim;
+       ru.ruhUpdate = config_.navyRuhUpdate;
+diff --git a/cachelib/cachebench/util/CacheConfig.cpp b/cachelib/cachebench/util/CacheConfig.cpp
+index 6314f0d..90ba7a5 100644
+--- a/cachelib/cachebench/util/CacheConfig.cpp
++++ b/cachelib/cachebench/util/CacheConfig.cpp
+@@ -97,6 +97,7 @@ CacheConfig::CacheConfig(const folly::dynamic& configJson) {
+   JSONSetVal(configJson, navySimFdpRuSizeMB);
+   JSONSetVal(configJson, navyPlacementCapacityFloors);
+   JSONSetVal(configJson, navySfifoReinsertHitThresholds);
++  JSONSetVal(configJson, navySfifoSrReinsertPct);
+   JSONSetVal(configJson, navyBigHashRuMode);
+   JSONSetVal(configJson, navyBigHashMode);
+   JSONSetVal(configJson, navyNemoSetGroupSizeMB);
+@@ -142,7 +143,7 @@ CacheConfig::CacheConfig(const folly::dynamic& configJson) {
+   // if you added new fields to the configuration, update the JSONSetVal
+   // to make them available for the json configs and increment the size
+   // below
+-  checkCorrectSize<CacheConfig, 1264>();
++  checkCorrectSize<CacheConfig, 1288>();
+ 
+   if (numPools != poolSizes.size()) {
+     throw std::invalid_argument(folly::sformat(
+diff --git a/cachelib/cachebench/util/CacheConfig.h b/cachelib/cachebench/util/CacheConfig.h
+index 8be5f37..dee671c 100644
+--- a/cachelib/cachebench/util/CacheConfig.h
++++ b/cachelib/cachebench/util/CacheConfig.h
+@@ -235,6 +235,8 @@ struct CacheConfig : public JSONConfig {
+   // SR mode + SFIFO: II SRs' segment = 1 + #thresholds below the average
+   // hit count of the objects reinserted into them, e.g. [1, 3]
+   std::vector<uint64_t> navySfifoReinsertHitThresholds{};
++  // SR mode + SFIFO: segment of any SR by the % of it filled by reinsertions
++  std::vector<uint64_t> navySfifoSrReinsertPct{};
+   // BigHash engine: "inplace" (original) | "log" (RU-aligned log, needs
+   // navySuperRegionSizeMB) | "nemo" (Set-Groups). navyBigHashRuMode=true is
+   // a legacy alias of "log".
+diff --git a/cachelib/navy/Factory.cpp b/cachelib/navy/Factory.cpp
+index ca68099..b826abb 100644
+--- a/cachelib/navy/Factory.cpp
++++ b/cachelib/navy/Factory.cpp
+@@ -128,6 +128,7 @@ class BlockCacheProtoImpl final : public BlockCacheProto {
+     config_.useSplitThreshold = ru.useSplitThreshold;
+     config_.placementAccessThresholds = ru.placementAccessThresholds;
+     config_.sfifoHitThresholds = ru.sfifoHitThresholds;
++    config_.sfifoSrReinsPct = ru.sfifoSrReinsPct;
+     config_.capacityPolicy = ru.capacityPolicy;
+     config_.capacityFloors = ru.capacityFloors;
+     if (ru.numPriorities > 0) {
+diff --git a/cachelib/navy/block_cache/BlockCache.cpp b/cachelib/navy/block_cache/BlockCache.cpp
+index cc04e43..8be2ce9 100644
+--- a/cachelib/navy/block_cache/BlockCache.cpp
++++ b/cachelib/navy/block_cache/BlockCache.cpp
+@@ -328,6 +328,7 @@ BlockCache::BlockCache(Config&& config, ValidConfigTag)
+                                        placementSegments(config),
+                                        config.sfifoRatio,
+                                        config.sfifoHitThresholds,
++                                       config.sfifoSrReinsPct,
+                                        config.adoptSR}},
+       allocator_{regionManager_, config.totalPlacements()},
+       reinsertionPolicy_{makeReinsertionPolicy(config.reinsertionConfig)} {
+@@ -1108,7 +1109,7 @@ BlockCache::ReinsertionRes BlockCache::reinsertOrRemoveItem(
+   }
+   reinsertionCount_.inc();
+   reinsertionBytes_.add(entrySize);
+-  regionManager_.noteReinsertHits(addr.rid(), lr.currentHits());
++  regionManager_.noteReinsertHits(addr.rid(), lr.currentHits(), entrySize);
+   return ReinsertionRes::kReinserted;
+ }
+ 
+@@ -1170,7 +1171,7 @@ void BlockCache::drainDeferred(bool last) {
+       reinsertionCount_.inc();
+       reinsertionBytes_.add(size);
+       deferReinsertCount_.inc();
+-      regionManager_.noteReinsertHits(addr.rid(), d.hits);
++      regionManager_.noteReinsertHits(addr.rid(), d.hits, size);
+     } else if (status == Status::Ok) { // lost the race: written but unused
+       holeCount_.inc();
+       holeSizeTotal_.add(decodeSizeHint(encodeSizeHint(slotSize)));
+diff --git a/cachelib/navy/block_cache/BlockCache.h b/cachelib/navy/block_cache/BlockCache.h
+index 407fc38..2dc3bf7 100644
+--- a/cachelib/navy/block_cache/BlockCache.h
++++ b/cachelib/navy/block_cache/BlockCache.h
+@@ -121,6 +121,8 @@ class BlockCache final : public Engine {
+     std::vector<unsigned int> sfifoRatio;
+     // II SRs: SFIFO segment by average reinsert hit count (see RegionManager)
+     std::vector<uint64_t> sfifoHitThresholds;
++    // any SR: SFIFO segment by the % of the SR filled by reinsertions
++    std::vector<uint64_t> sfifoSrReinsPct;
+     // per-placement capacity floors (CapacityPolicy.h): type "" = off
+     std::string capacityPolicy;
+     std::vector<double> capacityFloors;
+diff --git a/cachelib/navy/block_cache/RegionManager.cpp b/cachelib/navy/block_cache/RegionManager.cpp
+index 672c0db..ca85e05 100644
+--- a/cachelib/navy/block_cache/RegionManager.cpp
++++ b/cachelib/navy/block_cache/RegionManager.cpp
+@@ -45,6 +45,7 @@ RegionManager::RegionManager(uint32_t numRegions,
+       placementSegment_{srConfig.placementSegment},
+       sfifoRatio_{srConfig.sfifoRatio},
+       sfifoHitThr_{srConfig.sfifoHitThresholds},
++      sfifoSrPct_{srConfig.sfifoSrReinsPct},
+       inMemBufFlushRetryLimit_{inMemBufFlushRetryLimit},
+       numRegions_{numRegions},
+       regionSize_{regionSize},
+@@ -244,6 +245,19 @@ uint16_t RegionManager::segmentOfLocked(uint32_t sr) {
+   const uint16_t pl = getRegion(RegionId{sr * regionsPerSR_}).getPriority();
+   const uint16_t base =
+       pl < placementSegment_.size() ? placementSegment_[pl] : 0;
++  // share of the SR filled by reinserted objects (any placement): measured at
++  // every seal, used for the segment only when sfifoSrPct_ is set
++  const uint64_t srBytes = uint64_t{regionsPerSR_} * regionSize_;
++  const uint64_t pct =
++      srBytes ? srReinsBytes_[sr].load(std::memory_order_relaxed) * 100 / srBytes : 0;
++  srReinsPctHist_[std::min<uint64_t>(pct / 10, 10)].inc();
++  if (base == 0 && !sfifoSrPct_.empty()) {
++    uint16_t cls = 0;
++    while (cls < sfifoSrPct_.size() && pct > sfifoSrPct_[cls]) {
++      cls++;
++    }
++    return sfifoRatio_.empty() ? cls : std::min<uint16_t>(cls, sfifoRatio_.size() - 1);
++  }
+   if (base == 0 || sfifoHitThr_.empty()) {
+     return base;
+   }
+@@ -465,6 +479,7 @@ void RegionManager::doReclaimSR(uint32_t sr) {
+     srSealedCnt_[sr] = 0; // adopted subRegions count from here on
+     srHitSum_[sr].store(0, std::memory_order_relaxed);
+     srHitCnt_[sr].store(0, std::memory_order_relaxed);
++    srReinsBytes_[sr].store(0, std::memory_order_relaxed);
+     srCursor_[sr] = 0;
+     srAdoptedBy_[sr] = -1;
+     srReclaiming_[sr] = 1;
+@@ -1043,10 +1058,12 @@ void RegionManager::resetEvictionPolicy() {
+     if (!srHitSum_) {
+       srHitSum_.reset(new std::atomic<uint64_t>[numSRs_]);
+       srHitCnt_.reset(new std::atomic<uint64_t>[numSRs_]);
++      srReinsBytes_.reset(new std::atomic<uint64_t>[numSRs_]);
+     }
+     for (uint32_t i = 0; i < numSRs_; i++) {
+       srHitSum_[i].store(0, std::memory_order_relaxed);
+       srHitCnt_[i].store(0, std::memory_order_relaxed);
++      srReinsBytes_[i].store(0, std::memory_order_relaxed);
+     }
+     if (!srLastAccess_) {
+       srLastAccess_.reset(new std::atomic<uint64_t>[numSRs_]);
+@@ -1213,6 +1230,9 @@ void RegionManager::getCounters(const CounterVisitor& visitor) const {
+     visitor("navy_bc_sr_adoptions", srAdoptCount_.get());
+     visitor("navy_bc_floor_protects", floorProtectCount_.get());
+     visitor("navy_bc_sfifo_demotions", sfifoDemoteCount_.get());
++    for (size_t b = 0; b < 11; b++) { // sealed SRs by reinserted share (10% buckets)
++      visitor(folly::sformat("navy_bc_sr_reinspct_b{}", b), srReinsPctHist_[b].get());
++    }
+     if (sfifoSel_) {
+       std::vector<uint64_t> segN(sfifoRatio_.size(), 0);
+       for (uint32_t sr = 0; sr < numSRs_; sr++) {
+diff --git a/cachelib/navy/block_cache/RegionManager.h b/cachelib/navy/block_cache/RegionManager.h
+index 37cbb4c..023c1a7 100644
+--- a/cachelib/navy/block_cache/RegionManager.h
++++ b/cachelib/navy/block_cache/RegionManager.h
+@@ -87,6 +87,10 @@ struct SuperRegionConfig {
+   // reinsertion SRs: segment = 1 + #thresholds strictly below the average
+   // hit count of the objects reinserted into the SR (empty = segment 1)
+   std::vector<uint64_t> sfifoHitThresholds;
++  // any SR: segment = #thresholds strictly below the % of the SR filled by
++  // reinserted objects (empty = off; pi puts reinsertions into the class's SR,
++  // so the placement alone cannot tell a hot SR from a cold one)
++  std::vector<uint64_t> sfifoSrReinsPct;
+   // reinsertion may adopt the SR being reclaimed when no SR is free
+   bool adoptSR{true};
+ };
+@@ -295,9 +299,10 @@ class RegionManager {
+ 
+   // a reinserted object with `hits` hits was written into region `rid`
+   // (feeds the SR's representative hit count for its SFIFO segment)
+-  void noteReinsertHits(RegionId rid, uint32_t hits) {
++  void noteReinsertHits(RegionId rid, uint32_t hits, uint64_t bytes) {
+     if (superRegionMode() && srHitSum_) {
+       const uint32_t sr = superRegionOf(rid);
++      srReinsBytes_[sr].fetch_add(bytes, std::memory_order_relaxed);
+       srHitSum_[sr].fetch_add(hits, std::memory_order_relaxed);
+       srHitCnt_[sr].fetch_add(1, std::memory_order_relaxed);
+     }
+@@ -449,12 +454,15 @@ class RegionManager {
+   void rebalanceNativeSfifoLocked();
+   const std::vector<unsigned int> sfifoRatio_;
+   const std::vector<uint64_t> sfifoHitThr_;
++  const std::vector<uint64_t> sfifoSrPct_;
+   bool sfifoSel_{false};
+   std::vector<uint16_t> srSeg_;
+   std::vector<uint64_t> srSegSeq_;
+   uint64_t segSeqCounter_{0};
+   std::unique_ptr<std::atomic<uint64_t>[]> srHitSum_;
+   std::unique_ptr<std::atomic<uint64_t>[]> srHitCnt_;
++  std::unique_ptr<std::atomic<uint64_t>[]> srReinsBytes_; // bytes reinserted into the SR
++  mutable AtomicCounter srReinsPctHist_[11]; // sealed SRs by reinserted share, 10% buckets
+   mutable AtomicCounter sfifoDemoteCount_;
+   mutable AtomicCounter floorProtectCount_;
+   mutable AtomicCounter floorOverrideCount_;
+diff --git a/cachelib/navy/common/RuConfig.h b/cachelib/navy/common/RuConfig.h
+index d930d94..bab00ca 100644
+--- a/cachelib/navy/common/RuConfig.h
++++ b/cachelib/navy/common/RuConfig.h
+@@ -32,6 +32,11 @@ struct RuConfig {
+   // SR mode + SFIFO: reinsertion SRs get segment 1 + #thresholds below the
+   // average hit count of their reinserted objects (empty = segment 1)
+   std::vector<uint64_t> sfifoHitThresholds;
++  // SR mode + SFIFO, for SRs of ANY placement (also pi, where reinsertions share
++  // the class's SR): segment = number of thresholds strictly below the share of
++  // the SR filled by reinserted objects, in percent (empty = off: first-insert
++  // SRs stay in segment 0)
++  std::vector<uint64_t> sfifoSrReinsPct;
+   // per-placement capacity floors (block_cache/CapacityPolicy.h)
+   std::string capacityPolicy; // "" = off, "static"
+   std::vector<double> capacityFloors;

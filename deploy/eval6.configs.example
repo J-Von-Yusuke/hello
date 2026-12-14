@@ -1,0 +1,32 @@
+# eval6.sh -C の config 一覧(bash で読みます。eval6.sh -n -C この一覧 で中身を確認できます)
+#
+# 動かすのは「個別 on」かつ「会社 on」かつ「種類 on」の行だけです。
+# on の行は上から順に 3 つずつ組になり、組の 1 つ目 -> 1 台目の SSD(-d の順)、2 つ目 -> 2 台目、...
+# 途中まで測った出力先(-o)で on/off を変えて組の顔ぶれが変わると、上書きせずに止まります。
+
+# 相対パスの起点(省略時: この一覧ファイルの場所。環境変数 CONFIG_DIR でも渡せます)
+CONFIG_DIR=/data/cachelib-configs
+
+# 会社別(トレースの提供元)の on/off: "1|名前" = on、"0|名前" = off
+# CONFIGS の会社名がここに無いと、綴りの誤りとして FAIL になります(空なら全部 on、検査なし)
+COMPANIES=(
+"1|Meta"
+"1|Twitter"
+"0|Alibaba"
+)
+
+# 種類別の on/off(書き方は COMPANIES と同じ)
+TYPES=(
+"1|KV"
+"1|CDN"
+"0|Storage"
+)
+
+# 個別 on/off | 会社 | 種類 | CONFIG_DIR からの相対パス
+CONFIGS=(
+"1|Meta|KV|meta/kvcache_202401.json"
+"1|Meta|CDN|meta/cdn_202312.json"
+"1|Twitter|KV|twitter/cluster52.json"
+"0|Twitter|KV|twitter/cluster17.json"
+"1|Alibaba|Storage|alibaba/block_2020.json"
+)
