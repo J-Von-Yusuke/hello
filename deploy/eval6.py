@@ -246,11 +246,12 @@ def gen(src, srcdir, cond, dev, a, info):
         c["writeAmpDeviceList"] = [dev["name"]]
     else:
         c.pop("writeAmpDeviceList", None)
-    if info.get("region_mb"):    # the Region the SR mode derives from the RU, and the clean regions of one clean SR: in every condition
+    if info.get("region_mb"):    # the Region the SR mode derives from the RU: in every condition
         c["navyRegionSizeMB"] = info["region_mb"]
+    if "clean_regions" in info:  # the config's, capped (plan)
         c["navyCleanRegions"] = info["clean_regions"]
         c["navyCleanRegionThreads"] = min(int(c.get("navyCleanRegionThreads", 1)), info["clean_regions"] + 1)
-    if info["kv"]:
+    if info["kv"] and cond in ("prop", "prop_nocap"):   # the proposed method has no BigHash for KV; the other conditions keep the config's
         c["navyBigHashSizePct"] = 0
     if a.fdp == "on":
         c.update({"navyEnableIoUring": True, "deviceEnableFDP": True, "navyQDepth": max(int(c.get("navyQDepth", 0)), 1)})
@@ -421,7 +422,7 @@ def plan(a):
         if not cc.get("navyHitsReinsertionThreshold") and not cc.get("navyProbabilityReinsertionThreshold"):
             W.append("%s: no reinsertion in the config: norein = base and sr_norein = sr (identical runs)" % nm)
         if kv and int(cc.get("navyBigHashSizePct", 0)) > 0:
-            c["notes"].append("KV: BigHash %s%% -> 0" % cc["navyBigHashSizePct"])
+            c["notes"].append("KV: BigHash %s%% -> 0 in prop / prop_nocap only (the proposed method has no BigHash for KV; the other conditions keep it)" % cc["navyBigHashSizePct"])
         if a.fdp == "on" and not int(cc.get("navyQDepth", 0)):
             c["notes"].append("navyQDepth 0 -> 1 (FDP needs async IO)")
         # traces: where they live
@@ -451,24 +452,26 @@ def plan(a):
             c["parcel_mb"] = oparcel[c["src"]]
     chunk = lambda ids: [ids[i:i + nd] for i in range(0, len(ids), nd)]
     batches = chunk(list(range(len(cfgs))))        # calibration (all devices at once)
-    if len(cfgs) % nd:
-        W.append("%d configs on %d devices: the last batch runs %d at once (the other devices wait)" % (len(cfgs), nd, len(cfgs) % nd))
+    if a.calib and len(cfgs) % nd:
+        W.append("%d configs on %d devices: the last calibration batch runs %d at once (the other devices wait)" % (len(cfgs), nd, len(cfgs) % nd))
 
-    # Region and clean regions: the SR mode takes its Region from the RU (the divisor nearest to the config's) and keeps
-    # --clean-sr SRs free; the Region mode gets the same Region and as many clean regions as hold about one clean SR
-    # (bytes), at most 4 (= 8 in-memory buffers: navyCleanRegions x 2 is the lowest buffer count), so that no condition
-    # loses more capacity / DRAM than another
+    # Region and clean regions: the SR mode takes its Region from the RU (the divisor nearest to the config's), in every
+    # condition. navyCleanRegions stays as in the config unless it is above --clean-regions (4 = 8 in-memory buffers:
+    # navyCleanRegions x 2 is the lowest buffer count); navyCleanRegionThreads at most navyCleanRegions + 1
     ru_b = int(a.ru_mb) * MiB if a.ru_mb else (next((fdp_ru_bytes(d["path"]) for d in devs if d["blk"]), 0) if a.fdp == "on" else 0) or a.sr_mb * MiB
     for c, src in cfgs:
         want = int(src["cache_config"].get("navyRegionSizeMB", 16)) * MiB
+        ocr = int(src["cache_config"].get("navyCleanRegions", 1))
+        c["clean_regions"] = cr = min(ocr, a.clean_regions)
+        if cr != ocr:
+            c["notes"].append("navyCleanRegions %d -> %d (cap --clean-regions; bufs >= %d)" % (ocr, cr, 2 * cr))
         rg = ru_divisor(ru_b, max(max(d["lba"] for d in devs), 4096), want)
         if not rg:
-            W.append("%s: RU %s has no divisor in [16, 256] MiB: the Region stays %s, clean regions as in the config" % (c["name"], hum(ru_b), hum(want)))
+            W.append("%s: RU %s has no divisor in [16, 256] MiB: the Region stays %s" % (c["name"], hum(ru_b), hum(want)))
             continue
-        cr = a.clean_regions or max(1, min(4, int(round(a.clean_sr * ru_b / float(rg)))))
-        c["region_mb"], c["clean_regions"], c["ru_b"] = rg // MiB, cr, ru_b
-        c["notes"].append("Region %s -> %d MiB (a divisor of the RU %s); navyCleanRegions %s -> %d (%d clean SR ~ %s; bufs >= %d)" % (
-            want // MiB, rg // MiB, hum(ru_b), src["cache_config"].get("navyCleanRegions", 1), cr, a.clean_sr, hum(a.clean_sr * ru_b), 2 * cr))
+        c["region_mb"], c["ru_b"] = rg // MiB, ru_b
+        if rg != want:
+            c["notes"].append("Region %s -> %d MiB (a divisor of the RU %s)" % (want // MiB, rg // MiB, hum(ru_b)))
 
     # sizes per config (NVM fits every device it may run on)
     for i, (c, src) in enumerate(cfgs):
@@ -530,9 +533,11 @@ def plan(a):
 
     writes = []
 
-    def add(phase, wave, ci, cond, d, stop_b, warm_b, pbytes, pos):
+    tmpl = dict(devs[0], path="@DEV@", name="@DEVNAME@", lba=max(d["lba"] for d in devs))   # main: the device is chosen at the start
+
+    def add(phase, wave, ci, cond, d, stop_b, warm_b, pbytes, pos, pin=""):
         c, src = cfgs[ci]
-        dev = devs[pos]
+        dev = devs[pos] if pos is not None else tmpl
         cfg = gen(src, c["srcdir"], cond, dev, a, c)
         rd_ = os.path.join(out, d)
         cb = os.path.join(a.cachelib, "build-cachelib/cachebench/cachebench")
@@ -550,16 +555,28 @@ def plan(a):
         hs = lambda js: hashlib.sha1((js + cmd.replace(rd_, "@RUN@")).encode()).hexdigest()[:12]
         js = json.dumps(cfg, sort_keys=True)
         h = hs(js.replace(dev["path"], "@DEV@"))         # the device is a placement, not a setting: a run may move
-        pd = rd(os.path.join(prev, d, "done"), "")
-        if pd and pd != h and pd in (hs(js), hs(js.replace(dev["path"], odev.get(os.path.join(prev, d), dev["path"])))):
+        pp = os.path.join(prev, d)
+        pd = rd(os.path.join(pp, "done"), "")
+        rp = rd(os.path.join(pp, "dev"), "") or odev.get(pp, "")      # where a finished run ran
+        alts = set()
+        for x in ([rp] if rp else []) + ([dev["path"]] if pos is not None else []):
+            jr = js.replace("@DEV@", x).replace("@DEVNAME@", os.path.basename(os.path.realpath(x)))
+            alts |= {hs(jr), hs(jr.replace(x, "@DEV@"))}               # made before the hash ignored the device
+        if pd and pd != h and pd in alts:
             if not a.dry_run:
-                open(os.path.join(prev, d, "done"), "w").write(h)      # made before the hash ignored the device
+                open(os.path.join(pp, "done"), "w").write(h)
             pd = h
+        if pd and pd != h and phase == "main":   # finished with other settings (e.g. clean regions): kept aside, run again
+            W.append("%s was finished with other settings: %s, run again" % (pp, "moved to %s.stale-%s" % (d, pd) if not a.dry_run else "will be moved aside"))
+            if not a.dry_run:
+                os.rename(pp, "%s.stale-%s" % (pp, pd))
+            pd = ""
         if pd and pd != h:
-            X.append("%s holds results of other settings (done %s != %s): use a new -o, or go back to the settings of that run" % (os.path.join(prev, d), pd, h))
+            X.append("%s holds results of other settings (done %s != %s): use a new -o, or go back to the settings of that run" % (pp, pd, h))
         if not os.path.exists(os.path.join(rd_, "done")):    # never touch the files a finished run was made with
             writes.append((rd_, cfg, cmd))
-        runs.append({"phase": phase, "wave": wave, "dir": rd_, "dev": dev["path"], "set": pos,
+        runs.append({"phase": phase, "wave": wave, "dir": rd_, "dev": dev["path"] if pos is not None else pin,
+                     "set": pos if pos is not None else next((i for i, x in enumerate(devs) if x["path"] == pin), -1),
                      "cfg": c["name"], "cond": cond, "stop": stop_b, "hash": h})
         if wave not in waves:
             waves.append(wave)
@@ -569,57 +586,68 @@ def plan(a):
     for x in calib_conds + a.conds.split(","):
         if x not in CONDS:
             die("unknown condition %s (%s)" % (x, " ".join(CONDS)))
-    pend = [ci for ci, (c, _) in enumerate(cfgs) if any(not os.path.exists(os.path.join(prev, "main", c["name"], x, "done")) for x in a.conds.split(","))]
-    mbatches = chunk(pend)
-    for b in mbatches:
-        fx = sum(sum(mem_static(gen(cfgs[i][1], cfgs[i][0]["srcdir"], "prop", devs[0], a, cfgs[i][0])["cache_config"]).values()) for i in b)
-        if fx > budget_line:
-            X.append("main batch %s: DRAM caches + buffers + parcels + hash tables = %s > RAM %s - reserve %s" % (
-                [cfgs[i][0]["name"] for i in b], hum(fx), hum(memtotal), hum(reserve)))
+    for c, src in cfgs:      # main: any nd configs may run at once, each in RAM / devices
+        fx = sum(mem_static(gen(src, c["srcdir"], "prop", devs[0], a, c)["cache_config"]).values())
+        if fx > budget_line // nd:
+            X.append("%s: DRAM cache + buffers + parcel + hash tables = %s > (RAM %s - reserve %s) / %d devices" % (
+                c["name"], hum(fx), hum(memtotal), hum(reserve), nd))
     cl = a.conds.split(",")                # base_end is always the last wave of a batch
     a.conds = ",".join([x for x in cl if x != "base_end"] + (["base_end"] if "base_end" in cl else []))
     if "base_end" in cl and "base" not in cl:
         W.append("--conds has base_end without base: the drift check has nothing to compare")
-    for ci, (c, _) in enumerate(cfgs):
+    for ci, (c, _) in enumerate(cfgs if a.calib else []):    # calibration only with --phase calib
         cal = tob(a.calib_bytes) if a.calib_bytes != "auto" else min(max(int(1.25 * c["nvm_mb"] * MiB), 64 * GiB), warm)
         c["calib_b"] = cal
         for cond in calib_conds:          # alone on the machine: the memory of one process
             add("calib", "cs-%s-%s" % (c["name"], cond), ci, cond, "calib/single/%s/%s" % (c["name"], cond), cal, cal // 2, max(cal // 8, GiB), ci % nd)
     pc = "prop" if "prop" in calib_conds else calib_conds[-1]
-    for bi, b in enumerate(batches):      # all devices at once: the whole system (the heaviest condition)
+    for bi, b in enumerate(batches if a.calib else []):      # all devices at once: the whole system (the heaviest condition)
         for pos, ci in enumerate(b):
             c = cfgs[ci][0]
             old = glob.glob(os.path.join(prev, "calib", "par*", c["name"], pc, "done"))   # a finished one, from whatever batch
             dd = os.path.relpath(os.path.dirname(old[0]), prev).replace(os.sep, "/") if old else "calib/par/%s/%s" % (c["name"], pc)
             add("calib", "cp-b%d" % bi, ci, pc, dd, c["calib_b"], c["calib_b"] // 2, max(c["calib_b"] // 8, GiB), pos)
-    for bi, b in enumerate(mbatches):     # only configs with runs left: finished ones neither run nor hold a device
+    # main: one queue, condition by condition (base of every config first); a run starts on the first free device;
+    # a config stays on the SSD of its first run (the pin): its conditions are compared on one SSD
+    alive = [x["path"] for x in devs]
+    pins = {}
+    for c, _ in cfgs:
         for cond in a.conds.split(","):
-            for pos, ci in enumerate(b):
-                add("main", "m-b%d-%s" % (bi, cond), ci, cond, "main/%s/%s" % (cfgs[ci][0]["name"], cond), stop, warm, tob(a.progress_bytes), pos)
-    for ci in range(len(cfgs)):           # finished runs of configs not in mbatches stay in the plan (summary, budget)
-        if ci not in pend:
-            for cond in a.conds.split(","):
-                add("main", "m-done", ci, cond, "main/%s/%s" % (cfgs[ci][0]["name"], cond), stop, warm, tob(a.progress_bytes), ci % nd)
+            pp = os.path.join(prev, "main", c["name"], cond)
+            x = rd(pp + "/dev", "") or odev.get(pp, "")
+            if x and os.path.exists(pp + "/done") and c["name"] not in pins:
+                pins[c["name"]] = x
+        if c["name"] in pins and pins[c["name"]] not in alive:
+            W.append("%s: its finished runs are on %s, which is not given: the rest runs on another SSD" % (c["name"], pins.pop(c["name"])))
+    # the longest first (LPT): the configs with the most trace bytes take the devices first (e.g. 3 CDN configs -> one per
+    # SSD, side by side); the smaller ones go to whichever device frees first
+    sz = lambda ci: sum(t["size"] for t in cfgs[ci][0]["traces"] if t["size"] > 0)
+    order = sorted(range(len(cfgs)), key=lambda ci: -sz(ci)) if a.order == "size" else list(range(len(cfgs)))
+    for cond in a.conds.split(","):
+        for ci in order:
+            c = cfgs[ci][0]
+            add("main", "q", ci, cond, "main/%s/%s" % (c["name"], cond), stop, warm, tob(a.progress_bytes), None, pins.get(c["name"], ""))
 
     for c, src in cfgs:       # DRAM a process needs for sure: the weight of its share while calibrating, the floor of its limit
         c["static"] = sum(mem_static(gen(src, c["srcdir"], "prop", devs[0], a, c)["cache_config"]).values())
     P = {"out": out, "created": time.strftime("%Y-%m-%d %H:%M:%S"), "args": vars(a), "devices": devs,
          "sets": [cpustr(s) for s in sets], "set_nodes": setnodes, "reserved": cpustr(res), "memtotal": memtotal,
-         "mem_reserve": reserve, "configs": [c for c, _ in cfgs], "batches": batches, "mbatches": mbatches, "runs": runs, "waves": waves,
+         "mem_reserve": reserve, "configs": [c for c, _ in cfgs], "batches": batches, "pins": pins, "order": [cfgs[ci][0]["name"] for ci in order], "runs": runs, "waves": waves,
          "calib_par_cond": pc, "config_list": lst, "warnings": W, "errors": X}
     if X and not a.dry_run:     # a real run stops: keep plan.json and the run files of the experiment as they are
         json.dump(P, open(os.path.join(out, "plan.failed.json"), "w"), indent=1)
     else:
         for rd_, cfg, cmd in writes:
             os.makedirs(rd_, exist_ok=True)
-            json.dump(cfg, open(os.path.join(rd_, "config.json"), "w"), indent=2)
+            js = json.dumps(cfg, indent=2)       # @DEV@: the runner writes config.json when it knows the device
+            open(os.path.join(rd_, "config.json.in" if "@DEV@" in js else "config.json"), "w").write(js)
             open(os.path.join(rd_, "cmd.sh"), "w").write(cmd)
         json.dump(P, open(os.path.join(out, "plan.json"), "w"), indent=1)
         if os.path.exists(os.path.join(out, "plan.failed.json")):
             os.remove(os.path.join(out, "plan.failed.json"))
         with open(os.path.join(out, "runs.tsv"), "w") as f:
             for r in runs:
-                f.write("\t".join([r["phase"], r["wave"], r["dir"], r["dev"], P["sets"][r["set"]], r["cfg"], r["cond"], r["hash"]]) + "\n")
+                f.write("\t".join([r["phase"], r["wave"], r["dir"], r["dev"] or "-", P["sets"][r["set"]] if r["set"] >= 0 else "-", r["cfg"], r["cond"], r["hash"]]) + "\n")
     show(P, a, cfgs)
     return 1 if X else 0
 
@@ -633,7 +661,7 @@ def show(P, a, cfgs):
     if off:
         p(" offline CPUs %s are not used" % off)
     p(" reserved CPUs %s: OS, monitors, iostat" % P["reserved"])
-    p("== devices (config i of a batch -> device i; its run is pinned to CPU set i)")
+    p("== devices (a run on device i gets CPU set i)")
     for i, d in enumerate(P["devices"]):
         p(" %d %-14s %s %s %s fw %s, %s, LBA %d, NUMA %s, PCIe %s -> CPUs %s (node %s)" % (
             i, d["path"], "block" if d["blk"] else ("MISSING" if d.get("missing") else "file"), d["model"], d["serial"],
@@ -648,29 +676,23 @@ def show(P, a, cfgs):
             p("  %-3s %-12s %-10s %s%s" % ("on" if r["on"] else "off", r["company"], r["type"], r["rel"], "" if r["on"] else "   (%s)" % r["why"]))
         p(" %d of %d entries on" % (sum(r["on"] for r in L["rows"]), len(L["rows"])))
     p("== configs")
-    for bi, b in enumerate(P["batches"]):
-        for pos, i in enumerate(b):
-            c = P["configs"][i]
-            cc = gen(cfgs[i][1], c["srcdir"], "base", P["devices"][pos], a, c)["cache_config"]
-            tc = cfgs[i][1]["test_config"]
-            m = mem_static(cc)
-            thr = int(tc.get("numThreads", 0)) + int(cc.get("navyReaderThreads", 32)) + int(cc.get("navyWriterThreads", 32)) + int(cc.get("navyCleanRegionThreads", 1))
-            p(" batch %d dev %d  %s  (%s, %s)" % (bi, pos, c["name"], c["generator"] or "?", "KV: BigHash off" if c["kv"] else "not KV"))
-            p("    DRAM %s  NVM %s  buffers %d x %dMiB  parcel %dMiB  hash tables %s  -> fixed %s / process" % (
-                hum(m["dram"]), hum(c["nvm_mb"] * MiB), c["bufs"], int(cc.get("navyRegionSizeMB", 16)), c["parcel_mb"], hum(m["hashtable"]), hum(sum(m.values()))))
-            p("    threads ~%d (numThreads %s + navy readers %s + writers %s + clean %s) on %d CPUs; fibers stack %sKB" % (
-                thr, tc.get("numThreads", "?"), cc.get("navyReaderThreads", 32), cc.get("navyWriterThreads", 32),
-                cc.get("navyCleanRegionThreads", 1), len(cpulist(P["sets"][pos])), cc.get("navyStackSizeKB", 16)))
-            for tr in c["traces"]:
-                p("    trace %s (%s, %s on %s)" % (tr["path"], hum(tr["size"]) if tr["size"] >= 0 else "missing", tr["fs"], tr["on"] or "?"))
-            for n in c["notes"]:
-                p("    note: " + n)
-    mb = P.get("mbatches", [])
-    if mb:
-        p(" main batches (only configs with runs left, packed onto the %d devices): %s" % (len(P["devices"]),
-          "  |  ".join(" + ".join(P["configs"][i]["name"] for i in b) for b in mb)))
-    else:
-        p(" main: every run is finished")
+    for i, c in enumerate(P["configs"]):
+        pos = 0
+        cc = gen(cfgs[i][1], c["srcdir"], "base", P["devices"][pos], a, c)["cache_config"]
+        tc = cfgs[i][1]["test_config"]
+        m = mem_static(cc)
+        thr = int(tc.get("numThreads", 0)) + int(cc.get("navyReaderThreads", 32)) + int(cc.get("navyWriterThreads", 32)) + int(cc.get("navyCleanRegionThreads", 1))
+        p(" %s  (%s, %s; %s)" % (c["name"], c["generator"] or "?", "KV: BigHash off in prop" if c["kv"] else "not KV",
+                                 "pinned to " + P["pins"][c["name"]] if c["name"] in P["pins"] else "on the first free device"))
+        p("    DRAM %s  NVM %s  buffers %d x %dMiB  parcel %dMiB  hash tables %s  -> fixed %s / process" % (
+            hum(m["dram"]), hum(c["nvm_mb"] * MiB), c["bufs"], int(cc.get("navyRegionSizeMB", 16)), c["parcel_mb"], hum(m["hashtable"]), hum(sum(m.values()))))
+        p("    threads ~%d (numThreads %s + navy readers %s + writers %s + clean %s) on %d CPUs; fibers stack %sKB" % (
+            thr, tc.get("numThreads", "?"), cc.get("navyReaderThreads", 32), cc.get("navyWriterThreads", 32),
+            cc.get("navyCleanRegionThreads", 1), len(cpulist(P["sets"][pos])), cc.get("navyStackSizeKB", 16)))
+        for tr in c["traces"]:
+            p("    trace %s (%s, %s on %s)" % (tr["path"], hum(tr["size"]) if tr["size"] >= 0 else "missing", tr["fs"], tr["on"] or "?"))
+        for n in c["notes"]:
+            p("    note: " + n)
     p("== conditions (all: FDP %s, the same buffers / parcels / DRAM / threads)" % a.fdp)
     for x in a.conds.split(","):
         p(" %-10s %s" % (x, DESC[x]))
@@ -680,12 +702,15 @@ def show(P, a, cfgs):
         p(" prop = %s" % json.dumps(pr))
     p("== measurement")
     p(" warmup %s, stop %s (device bytes), stats every %s / %d ops / %ds" % (a.warmup, a.stop, a.progress_bytes, a.progress_ops, a.progress_sec))
-    cal = sorted(set(hum(c["calib_b"]) for c in P["configs"]))
-    p(" calibration: every config alone (conditions %s), then all devices at once (%s); %s written per run" % (
-        a.calib_conds, P["calib_par_cond"], " / ".join(cal)))
-    nmain = sum(1 for r in P["runs"] if r["phase"] == "main")
-    p(" main: %d runs in %d waves; each device writes up to %s" % (nmain, sum(1 for w in P["waves"] if w.startswith("m-")),
-                                                                     hum(tob(a.stop) * len(a.conds.split(",")) * len(P["batches"]))))
+    if a.calib:
+        cal = sorted(set(hum(c["calib_b"]) for c in P["configs"]))
+        p(" calibration: every config alone (conditions %s), then all devices at once (%s); %s written per run" % (
+            a.calib_conds, P["calib_par_cond"], " / ".join(cal)))
+    mr = [r for r in P["runs"] if r["phase"] == "main"]
+    left = sum(1 for r in mr if not os.path.exists(os.path.join(a.prev or P["out"], "main", r["cfg"], r["cond"], "done")))
+    p(" main order (%s): %s" % ("trace bytes, the largest first" if a.order == "size" else "as listed", " > ".join(P["order"])))
+    p(" main: %d runs, %d left, in one queue (condition by condition, base of every config first); a free device takes the"
+      " next run of an unpinned config or of a config pinned to it; no wave: the devices do not wait for each other" % (len(mr), left))
     for w in P["warnings"]:
         p("  WARN  " + w)
     for x in P["errors"]:
@@ -991,7 +1016,7 @@ def summary(a):
         f2 = lambda x: "" if x is None else "%.2f" % x
         f3 = lambda x: "" if x is None else "%.3f" % x
         cf = next((c for c in P["configs"] if c["name"] == r["cfg"]), {})
-        rows.append([r["phase"], cf.get("company") or "-", cf.get("type") or "-", r["cfg"], r["cond"], os.path.basename(r["dev"]), state, "%.2f" % (g("elapsed") / 3600),
+        rows.append([r["phase"], cf.get("company") or "-", cf.get("type") or "-", r["cfg"], r["cond"], os.path.basename(rd(d + "/dev", "") or r["dev"]), state, "%.2f" % (g("elapsed") / 3600),
                      "%.2f" % (g("nvmDeviceB") / TiB), "%.1f" % g("ops"),
                      "%.1f" % (ow / dtw / 1e3) if ow and dtw > 0 else "",
                      f2(val(F[1], "Hit Ratio", "Since Warmup")), f2(val(F[1], "NVM Hit Ratio", "Since Warmup")), bm,
@@ -1071,7 +1096,9 @@ def main():
     p.add_argument("--sr-mb", type=int, default=1024)
     p.add_argument("--clean-sr", type=int, default=2)
     p.add_argument("--ru-mb", type=int, default=0)
-    p.add_argument("--clean-regions", type=int, default=0)
+    p.add_argument("--clean-regions", type=int, default=4)
+    p.add_argument("--calib", action="store_true")
+    p.add_argument("--order", choices=["size", "list"], default="size")
     p.add_argument("--otsu", default="bins=1/hold=4/band=2")
     p.add_argument("--cap-policy", default="ghost_gradient")
     p.add_argument("--cap-params", default="w=0/ff=0/move=4")

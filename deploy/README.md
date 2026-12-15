@@ -258,7 +258,7 @@ sudo ./preflight.sh -d /dev/nvme0n1 -L ~/cachelib-ru --run     # さらに 2GB �
 
 ```bash
 sudo ./eval6.sh -n -c kv.json -c cdn.json -c blk.json -L ~/cachelib-ru -o ./ev1   # DRY RUN(装置に何も書かない)
-sudo ./eval6.sh    -c kv.json -c cdn.json -c blk.json -L ~/cachelib-ru -o ./ev1   # basic -> calib -> main
+sudo ./eval6.sh    -c kv.json -c cdn.json -c blk.json -L ~/cachelib-ru -o ./ev1   # basic -> main
 sudo ./eval6.sh    -c kv.json -c cdn.json -c blk.json -L ~/cachelib-ru -o ./ev1   # 途中で止めたら同じコマンドで再開
 ```
 
@@ -275,12 +275,12 @@ CONFIGS=(                                           # 個別 on/off | 会社 | �
 ```
 
 ```bash
-sudo ./eval6.sh -n -C configs.list -o ./ev1    # 一覧の on/off 表と、組(同時に走る 3 つ)が出ます
+sudo ./eval6.sh -n -C configs.list -o ./ev1    # 一覧の on/off 表と、実行の順が出ます
 ```
 
-- 動かすのは、個別・会社・種類の 3 つとも on の行だけです。on の行は上から 3 つずつ組になり、組の i 番目が i 台目の SSD で 6 条件すべてを走ります(条件の比較は同じ SSD の上)。
+- 動かすのは、個別・会社・種類の 3 つとも on の行だけです。実行の順は「条件ごと、その中は一覧の上から」です(下の `main`)。
 - FAIL:`COMPANIES` / `TYPES` に無い名前(綴りの誤り)、書式の誤り、同じ config が 2 回 on、on の config が無い。off の行の誤りは WARN。CRLF の改行でも読めます。
-- 途中まで測った出力先で on/off を変え、測定済みの組の顔ぶれ(SSD や並走相手)が変わるときは FAIL で止まります。新しい組が後ろに増えるだけなら続けられます。
+- 途中まで測った出力先で on/off を変えても続けられます。測定済みの試験はそのまま使い、新しい config は列の後ろに加わります。
 - 出力の名前は `会社-種類-ファイル名`(例:`main/Meta-KV-kvcache_202401/prop/`)、`summary.tsv` には company と type の列が付きます。
 - 測定済みの出力先に DRY RUN を流しても、その中身は変えません(`-o/dry-run/` に書きます)。測定済みの試験の `config.json` / `cmd.sh` は、本番でも書き直しません。
 
@@ -292,23 +292,29 @@ sudo ./eval6.sh -n -C configs.list -o ./ev1    # 一覧の on/off 表と、組(�
 | `sr_norein` | `sr` から再挿入を外す |
 | `prop` | `base` + 提案手法(SR、Otsu の分類、ghost による容量配分、cb の再挿入)。追い出しは Region 単位 LRU。再挿入は cb だけが判定するので、config の `navyHitsReinsertionThreshold` / `navyProbabilityReinsertionThreshold` は消します(使われないため。`--reinsert ""` で cb を外したときは残し、それが判定します) |
 | `prop_nocap` | `prop` から容量配分を外す(BMR 保護なし) |
-| `base_end` | `base` をもう一度、必ず最後の波で。`base_end` − `base` は「順番だけ」で変わった量(SSD の摩耗・温度・状態など)。`summary` が各条件の効果と並べて `drift.tsv` に出し、効果の 25% を超えると LARGE と表示します(その大きさの条件差は、順番と実行ごとのばらつきから区別できない、の意味。1 回の再測定では順番とばらつきは分けられません)。要らなければ `--conds` から外します |
+| `base_end` | `base` をもう一度、その config の最後に。`base_end` − `base` は「順番だけ」で変わった量(SSD の摩耗・温度・状態など)。`summary` が各条件の効果と並べて `drift.tsv` に出し、効果の 25% を超えると LARGE と表示します(その大きさの条件差は、順番と実行ごとのばらつきから区別できない、の意味。1 回の再測定では順番とばらつきは分けられません)。要らなければ `--conds` から外します |
 
-**Region と空き Region(全条件で同じ)**:SR モードは Region を RU の約数(16〜256MiB で設定値に最も近いもの)に書き換え、空きは `--clean-sr` 個の SR です。通常の CacheLib も同じ Region 大きさにし、`navyCleanRegions` は「`--clean-sr` 個の SR とバイト数が最も近い値(1〜4)」に置き換えます(元の config の値、たとえば 161 は、空き 33GB とバッファ 322 面の DRAM を使うので採りません)。バッファは `navyCleanRegions × 2` 面が下限なので、4 なら `--bufs 8` と一致します。`navyCleanRegionThreads` は `navyCleanRegions + 1` 以下に切り詰めます。RU の大きさは `nvme fdp configs` で読み(読めなければ `--sr-mb`)、`--ru-mb` / `--clean-regions` で上書きできます。計画の表示の `note:` に、置き換えた値が出ます。
+**Region と空き Region(全条件で同じ)**:SR モードは Region を RU の約数(16〜256MiB で設定値に最も近いもの)に書き換え、空きは `--clean-sr` 個の SR です。通常の CacheLib も同じ Region の大きさにします。`navyCleanRegions` は、元の config の値が `--clean-regions`(既定 4)以下ならそのまま、超えていれば 4 にします(たとえば 161 は、空き 21GB とバッファ 322 面の DRAM を使うので採りません)。`navyCleanRegionThreads` も、元の値が `navyCleanRegions + 1` 以下ならそのままです。バッファは `navyCleanRegions × 2` 面が下限なので、4 以下なら `--bufs 8` が全条件で共通に使えます。元の値が小さい config では、通常の CacheLib の空き(Region 数個)が SR モードの空き(SR 1 個)より小さくなります。元の config をなるべく変えないための選択です。RU の大きさは `nvme fdp configs` で読みます(読めなければ `--sr-mb`。`--ru-mb` で上書き)。計画の表示の `note:` に、変えた値が出ます。
 
-6 条件で共通にそろえるもの: FDP on(`navyQDepth` が 0 なら 1)、バッファ数(`--bufs`。SR では SubRegion の大きさが変わることがあり、総量は少し変わります)、parcel、DRAM、スレッド数、`repeatTraceReplay` は false。KV の config(generator が `replay`)は BigHash を 0 にします。永続化(`cacheDir`、`usePosixShm`)は外します(残っていれば WARN)。
+**BigHash**:KV 系の config(generator が `replay` / `binary-replay`。`--kv yes|no` で強制)でも、BigHash を 0 にするのは提案手法(`prop`、`prop_nocap`)だけです。通常の CacheLib 側(`base`、`norein`、`sr`、`sr_norein`)は config の `navyBigHashSizePct` のままです。KV 系でない config(`block-replay` など)は、どの条件でも変えません。
+
+6 条件で共通にそろえるもの: FDP on(`navyQDepth` が 0 なら 1)、バッファ数(`--bufs`。SR では SubRegion の大きさが変わることがあり、総量は少し変わります)、parcel、DRAM、スレッド数、`repeatTraceReplay` は false。永続化(`cacheDir`、`usePosixShm`)は外します(残っていれば WARN)。
 
 **3 つの段階**
 1. `basic`:サーバそのもの。各 SSD を Trim → 10 秒待ち → fio(128k 順書込、4k ランダム読み)、3 台同時の順書込、トレースの読み出し速度、システム設定。`--basic-dir` に `done` があれば飛ばします。
-2. `calib`:各 config を単体で(`--calib-conds`、既定 `base,prop`)、そのあと 3 台同時に、NVM の 1.25 倍だけ書いて、ピーク RSS を測ります(NVM 240GiB なら 300GiB。NVM の小さい試験用 config でも最低 64GiB 書き、warmup は超えません。`--calib-bytes` で変えられます)。**index と ghost は NVM が一巡するまで育つので、短すぎる試験ではメモリを少なく見積もります。** 結果から、全プロセス共通のメモリ上限(最大ピーク × 1.2 + 2GiB)を `budget.json` に書きます。校正の最後の 2 割(書込量の軸。書込量が取れなければ時間)でピーク RSS がまだ 2% 以上増えていた試験は WARN になります(育ち切る前に測った疑い。`--calib-bytes` を増やして測り直してください)。
-3. `main`:条件ごとの「波」で進めます。波の前に、その波で使う SSD をすべて Trim し、ページキャッシュを捨てて(どの条件もトレースを冷えた状態から読む)10 秒待ち、3 台を同時に始め、3 台とも終わってから次の波に移ります(どの条件も同じ相手と並走します)。
+2. `main`:全試験を 1 本の列にし、条件ごとに並べます(全 config の `base` が先頭、次に全 config の `norein`、…)。条件の中の config の順は、トレースのバイト数が多い順です(`--order size`、既定。長い仕事を先に割り振る LPT)。CDN のような大きい config 3 つが、最初に 3 台へ 1 つずつ固定されて並走し、小さい config は、`base` のあと先に空いた SSD が順に取ります。一覧の順にするなら `--order list`。空いた SSD は、待たずに次の試験を取ります(波はなく、SSD どうしは待ち合わせません)。取るのは「その SSD に固定された config」か「まだどこにも固定されていない config」の試験で、取った config はその SSD に固定されます。こうして、1 つの config の全条件は同じ SSD で測ります(条件の比較に SSD の差が入らない)。全 config の `base` が先に流れるので、各 config のピーク RSS が早くわかります(判定の行の `peakRSS=`、`mon.csv`)。
+   - 各試験の前に、その SSD を Trim し、その config のトレースのページキャッシュだけを捨て(並走中の他の試験のキャッシュは残す)、10 秒待ちます。
+   - メモリ上限は、1 試験あたり(RAM − 予約)÷ SSD 台数です(`--mem-max` で変えられます)。config の固定分(DRAM、バッファ、parcel、ハッシュ表)がこれを超えると FAIL です。
+3. `calib`(`--phase calib` を付けたときだけ):以前の短い校正(単体と 3 台同時)と `budget.json`。`main` には要りません。
+
+**縮退と再開**:開始時に応答しない SSD、Trim や fio に失敗した SSD、I/O エラーで試験が失敗しその後応答しない SSD は外し(`degraded.txt`)、残りで続けます。外した SSD に固定されていた config は、別の SSD に移ります(済んだ試験は残します)。止めたあとは同じコマンドで再開し、済んだ試験(`done`)は測り直しません。旧版(波の方式)で済んだ試験も、そのまま使います。設定が変わった済みの試験(たとえば `navyCleanRegions` の規則が変わった)は、`試験.stale-ハッシュ` に名前を変えて残し、測り直します。
 
 計測区間:warmup 1TiB、stop 15TiB(装置に書いたバイト)、統計は 50GiB ごと / 1M ops ごと / 10 分ごと(`bytes.log` / `ops.log` / `time.log`)。FINAL ブロックには、累積と Warmup 後の両方が入ります。結果の一覧は `summary.tsv` です(Warmup 後のヒット率、byteMiss、スループット、デバイス WAF、ピーク RSS、平均 CPU 使用コア数)。
 
 **資源の分け方と記録**
 - CPU:オンラインの CPU だけを、物理コア単位で 3 等分します(SMT の兄弟を別の試験に分けない)。先頭の 1 コア(`--reserve-cores`)と余りは OS と監視用です。NUMA ノードが分かれていれば、SSD と同じノードの組を割り当てます。
 - メモリ:systemd の scope で `MemoryMax`(上限を超えたらそのプロセスだけが止まる)、`MemorySwapMax=0`、`TasksMax=infinity`(スレッド数の上限を外す)。systemd が無ければ `taskset` だけ(メモリ上限なし、WARN)。
-- 記録:プロセスごとに RSS・ピーク RSS・スレッド数・CPU 時間・cgroup のメモリ・SSD の読み書きバイト(`mon.csv`)、システム全体の空きメモリ・各 CPU 組の使用率(`waves/*/sys.csv`)、あれば `iostat` と `mpstat`、実行前後の `nvme smart-log`。
+- 記録:プロセスごとに RSS・ピーク RSS・スレッド数・CPU 時間・cgroup のメモリ・SSD の読み書きバイト(`mon.csv`)、システム全体の空きメモリ・各 CPU 組の使用率(試験ごとの `sys.csv`)、あれば `iostat` と `mpstat`、実行前後の `nvme smart-log`。
 - 安全装置:ログが `--log-cap`(30GiB)を超えた試験、出力先の空きが `--min-free`(20GiB)を下回ったときは止めます。Ctrl-C は自分が起動したプロセスだけを止めます。終わった試験には設定のハッシュを残し、別の設定の結果に上書きしません。再起動で nvme の番号が入れ替わったら(シリアル番号で照合)止まります。各試験の終わりに、終了コード、Warmup と Stop の到達、FDP が有効か、SR と容量配分が条件どおりか、NAND 書込量(デバイス WAF の元。FDP 統計の MBMW)が取れたかを判定し、PASS / WARN / FAIL を出します。
 
 **止める・再開する・権限**
@@ -316,7 +322,7 @@ sudo ./eval6.sh -n -C configs.list -o ./ev1    # 一覧の on/off 表と、組(�
 - 同じ出力先で 2 つ同時には動きません(ロック)。
 - sudo で動かしても、終わるとき(正常終了・エラー・Ctrl-C・`--kill`)に出力先と basic の結果の中の root 所有のファイルを、sudo した利用者に戻します(`-o` で新しく作った親ディレクトリも)。他人のファイルには触れません。
 
-**ログの量(数日かかる実験)**:大きいのは 1M ops ごとの `ops.log` で、デバイスの統計は小さいです。終わった波の `ops.log`、`iostat.log`、`mpstat.log` は gzip します。
+**ログの量(数日かかる実験)**:大きいのは 1M ops ごとの `ops.log` で、デバイスの統計は小さいです。終わった試験の `ops.log`、`iostat.log`、`mpstat.log` は gzip します。
 
 | ログ | 間隔 | 量(1 試験、1 日あたりの目安) |
 |---|---|---|

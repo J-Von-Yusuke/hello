@@ -5,24 +5,25 @@
 #
 #   sudo ./eval6.sh -n -c kv.json -c cdn.json -c blk.json          # DRY RUN: plan + checks only
 #   sudo ./eval6.sh -n -C configs.list                             # the same from a config list
-#   sudo ./eval6.sh -c kv.json -c cdn.json -c blk.json -o ./ev1    # basic -> calib -> main
+#   sudo ./eval6.sh -c kv.json -c cdn.json -c blk.json -o ./ev1    # basic -> main
 #   sudo ./eval6.sh ... -o ./ev1 --phase main                      # resume: finished runs are skipped
 #   sudo ./eval6.sh --kill -o ./ev1                                # stop a running experiment (another terminal)
 #
 # phases
 #   basic  the server itself (fio per device and all at once, trace read speed, system
 #          settings); skipped when already measured (--basic-dir has "done")
-#   calib  short runs: every config alone (conditions --calib-conds), then all devices at
-#          once; peak RSS -> a memory limit per config (budget.json): the DRAM is not split equally
-#   main   the 6 conditions; config i of a batch runs on device i, condition by condition
-#          ("waves": a wave starts after every run of the previous wave ended). Only configs with
-#          runs left are batched, so a resumed experiment fills the devices again
+#   main   one queue, condition by condition: base of every config first, then norein, sr, ...; the configs in the
+#          order of --order: size = trace bytes, the largest first (default; e.g. 3 CDN configs one per SSD), list
+#          A free device takes the next run at once (no waves: the devices never wait for each other):
+#          a run of a config pinned to it, or of a config not pinned yet, which is then pinned to it.
+#          Every condition of a config runs on the SSD of its first run. Memory limit per run:
+#          (RAM - reserve) / devices, or --mem-max; the peak RSS of every run is printed and kept (mon.csv)
+#   calib  (only with --phase calib) the old short calibration runs and budget.json; main does not need them
 # degraded run: a device that does not answer at the start, whose Trim / fio fails, or whose run fails with an
-# I/O error and then does not answer, is dropped (degraded.txt); the plan is made again for the remaining devices
-# and the unfinished runs go on there. Finished runs stay valid wherever they ran (the device is not part of the
-# settings); the same command resumes after a stop, and devices that work again are used again.
-# Before every wave (and every fio test) each device of the wave gets an NVMe Trim
-# (nvme dsm, not blkdiscard) and the script waits --settle seconds.
+# I/O error and then does not answer, is dropped (degraded.txt); its configs move to the other devices.
+# Resume: the same command; finished runs are kept (a run finished with other settings is moved to DIR.stale-HASH
+# and run again). Before every run its device gets an NVMe Trim (nvme dsm, not blkdiscard), the page cache of
+# its trace files is dropped, and the script waits --settle seconds.
 #
 # conditions (all with FDP on, the same buffers / parcels / DRAM / threads):
 #   base        the config as it is                      norein      base, reinsertion off
@@ -30,7 +31,6 @@
 #   prop        base + proposed method, Region LRU       prop_nocap  prop without capacity allocation
 #   base_end    base again, always the last wave: base_end - base = the order (SSD wear / temperature /
 #               state) + run-to-run noise; summary prints it next to the condition effects
-# Before every wave the page cache is dropped too, so every condition reads its trace cold.
 #
 # options of this script                       (defaults)
 #   -c FILE            a cachebench config (repeat; 3 devices -> batches of 3)
@@ -43,7 +43,7 @@
 #   -d "DEV DEV DEV"   devices                    (/dev/nvme0n1 /dev/nvme1n1 /dev/nvme2n1)
 #   -L DIR             CacheLib checkout          ($HOME/cachelib-ru)
 #   -o DIR             output (use the same DIR to resume)   (./eval6-DATE)
-#   --phase LIST       basic,calib,main or all    (all)
+#   --phase LIST       basic,calib,main or all    (all = basic,main)
 #   -n, --dry-run      plan, write configs, print commands; nothing touches a device
 #   --yes              do not ask before writing the devices
 #   --isolation M      systemd (cgroup: CPUs + memory) | taskset (CPUs only) | none   (systemd if usable)
@@ -55,21 +55,23 @@
 #   --kill             stop the experiment running on -o OUT: eval6.sh, its cachebench (scopes), monitors;
 #                      the stopped runs are not done, the same command resumes them
 # Files made under sudo go back to the user who ran sudo when the script ends (also on errors / --kill);
-# ops.log and the iostat / mpstat logs of a finished wave are gzipped.
+# ops.log and the iostat / mpstat logs of a finished run are gzipped.
 #   --log-cap SIZE     a run whose logs grow past this is stopped (30GiB)
 #   --min-free SIZE    every run stops when the output disk has less free (20GiB)
-#   --mem-max SIZE     one memory limit for every process in main (default: budget.json from calib, per config)
-#   --mem-margin X     limit of a config = its largest calibration peak RSS x X + 2GiB (1.2)
+#   --mem-max SIZE     memory limit of every run in main ((RAM - reserve) / devices)
+#   --mem-margin X     calib only: limit of a config = its largest calibration peak RSS x X + 2GiB (1.2)
 #   --min-devices N    stop when fewer devices are left (1)
 # options passed to the planner (eval6.py plan)
 #   --warmup 1TiB --stop 15TiB --progress-bytes 50GiB --progress-ops 1000000 --progress-sec 600
 #   --max-hours H (0 = none)  --conds LIST (the 6 + base_end)  --calib-conds LIST|all (base,prop)
 #   --calib-bytes SIZE|auto (auto = 1.25 x NVM: 300GiB for 240GiB; at least 64GiB, at most warmup)  --fdp on|off|sim (on)
 #   --bufs N (config's, else 30)  --parcel-mb N (config's; lowered when the batch does not fit)
-#   --kv auto|yes|no (auto: generator replay/binary-replay -> BigHash off)
+#   --kv auto|yes|no (auto: generator replay/binary-replay = KV; yes / no: force; for a KV config BigHash is off
+#                     in prop and prop_nocap only, the other conditions keep the config's)
 #   --sr-mb N (1024; the RU size replaces it with --fdp on)  --clean-sr N (2)
 #   --ru-mb N (RU size for the Region / clean-region sizing; default: nvme fdp configs, else --sr-mb)
-#   --clean-regions N (clean regions of every condition; default: about --clean-sr SRs of bytes, 1..4)
+#   --order size|list (size: the configs with the most trace bytes first; list: as given)
+#   --clean-regions N (4: navyCleanRegions of the config if it is not above N, else N; navyCleanRegionThreads <= it + 1)
 #   --otsu S --cap-policy S --cap-params S --reinsert S --reinsert-placement S  (as verify_prop.sh)
 #   --reserve-cores N (1)  --cpusets "A;B;C"  --mem-reserve SIZE (16GiB)
 set -uo pipefail
@@ -106,14 +108,14 @@ while [ $# -gt 0 ]; do
     --min-devices) need "$@"; MINDEV="$2"; shift ;;
     --fdp) need "$@"; FDP="$2"; PYA+=(--fdp "$2"); shift ;;
     --warmup|--stop|--progress-bytes|--progress-ops|--progress-sec|--max-hours|--conds|--calib-conds|--calib-bytes|\
-    --bufs|--parcel-mb|--kv|--sr-mb|--clean-sr|--ru-mb|--clean-regions|--otsu|--cap-policy|--cap-params|--reinsert|--reinsert-placement|\
+    --order|--bufs|--parcel-mb|--kv|--sr-mb|--clean-sr|--ru-mb|--clean-regions|--otsu|--cap-policy|--cap-params|--reinsert|--reinsert-placement|\
     --reserve-cores|--cpusets|--mem-reserve) need "$@"; PYA+=("$1" "$2"); shift ;;
-    -h|--help) sed -n '3,74p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) awk 'NR>2 && /^#/{print; next} NR>2{exit}' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) die "unknown option: $1 (-h)" ;;
   esac
   shift
 done
-[ "$PHASES" = all ] && PHASES=basic,calib,main
+[ "$PHASES" = all ] && PHASES=basic,main
 has() { case ",$PHASES," in *",$1,"*) true ;; *) false ;; esac; }
 command -v $PY >/dev/null || die "python3 is required"
 bytes() { $PY -c 'import sys; sys.path.insert(0, sys.argv[1]); import eval6; print(eval6.tob(sys.argv[2]))' "$HERE" "$1"; }
@@ -170,7 +172,7 @@ fi
 read -r -a DEVA <<< "$DEVS"
 
 # ---------------------------------------------------------------- degraded devices
-REPLAN=0; FAILED=()
+REPLAN=0; FAILED=(); declare -A PIN=()   # PIN[config] = the device its conditions run on (main)
 dev_ok() { # does the device answer? (NVMe controller + one direct read; a file device: its directory)
   local d=$1
   if [ -b "$d" ]; then
@@ -184,6 +186,7 @@ mark_dead() { # mark_dead DEV REASON: drop the device; the plan is made again fo
   is_alive "$d" || return 0
   for x in "${DEVA[@]}"; do [ "$x" = "$d" ] || n+=("$x"); done; DEVA=("${n[@]}"); REPLAN=1
   echo "  DEGRADE  $d dropped ($2); ${#DEVA[@]} device(s) left: ${DEVA[*]}"
+  for x in "${!PIN[@]}"; do [ "${PIN[$x]}" = "$d" ] && { unset "PIN[$x]"; echo "  note: $x moves to another SSD (its finished runs stay)"; }; done
   [ "$DRY" = 1 ] || echo "$(date '+%F %T')	$d	$2" >> "$REAL/degraded.txt"
 }
 if [ "$DRY" = 0 ]; then   # a device that does not answer now is left out (it may be used again at the next start)
@@ -196,7 +199,7 @@ fi
 pj() { $PY -c 'import json,sys; P=json.load(open(sys.argv[1])); print(eval(sys.argv[2]))' "$PJF" "$1"; }
 do_plan() {
   echo "== plan  ($OUT)"
-  $PY "$HERE/eval6.py" plan --devices "${DEVA[@]}" -o "$OUT" --prev "$REAL" -L "$CL" $( [ "$DRY" = 1 ] && echo --dry-run ) "${PYA[@]}"
+  $PY "$HERE/eval6.py" plan --devices "${DEVA[@]}" -o "$OUT" --prev "$REAL" -L "$CL" $( [ "$DRY" = 1 ] && echo --dry-run ) $(has calib && echo --calib) "${PYA[@]}"
   PLAN_RC=$?
   [ "$PLAN_RC" -le 1 ] || exit "$PLAN_RC"
   PJF="$OUT/plan.json"; [ -f "$OUT/plan.failed.json" ] && PJF="$OUT/plan.failed.json"   # FAIL: the planner left plan.json alone
@@ -311,6 +314,7 @@ check_run() { # check_run DIR COND RC -> one line
     case "${n:-0}" in 0|0.0|0.00) [ "$r" = PASS ] && r=WARN; s="$s NO-NAND-BYTES(device WAF missing)" ;; *) s="$s nand" ;; esac
   fi
   ca=$(cat "$d/cpus_allowed" 2>/dev/null); s="$s cpus=$ca"
+  s="$s peakRSS=$(awk -F, 'NR>1{for(i=3;i<=7;i+=4)if($i>m)m=$i}END{printf "%.1fGiB", m/1048576}' "$d/mon.csv" 2>/dev/null)"
   echo "   $r  ${d#$OUT/}:$s"
   [ "$r" != FAIL ]
 }
@@ -375,6 +379,82 @@ run_wave() { # run_wave WAVE
   done
   RUNNING=()
   for l in iostat mpstat; do [ -f "$wd/$l.log" ] && nice gzip -f "$wd/$l.log"; done
+}
+
+# ---------------------------------------------------------------- main: one queue, no waves
+cold_traces() { # cold_traces CONFIG: drop the page cache of its trace files (the other runs keep theirs)
+  $PY -c 'import json,sys; P=json.load(open(sys.argv[1])); print("\n".join(t["path"] for c in P["configs"] if c["name"] == sys.argv[2] for t in c["traces"] if t["size"] > 0))' \
+      "$PJF" "$1" | while read -r t; do dd if="$t" iflag=nocache count=0 status=none 2>/dev/null; done
+}
+run_queue() {
+  local -a Q=() SETA=(); local -A BUSY=() RPID=() RBG=() DSET=() DDONE=()
+  local l ph wv d dev cpus cfg cond h i j x rc mem nm
+  mapfile -t Q < <(awk -F'\t' '$1=="main"' "$OUT/runs.tsv")
+  for l in "${Q[@]}"; do IFS=$'\t' read -r ph wv d dev cpus cfg cond h <<< "$l"; [ "$dev" = - ] || PIN[$cfg]=$dev; done
+  read -r -a SETA <<< "$(pj '" ".join(P["sets"])')"
+  i=0; for x in $(pj '" ".join(d["path"] for d in P["devices"])'); do DSET[$x]=${SETA[$i]}; i=$((i+1)); done
+  mem=${MEMMAX:-$(( ROOM / ${#SETA[@]} ))}
+  echo "== main: one queue on ${DEVA[*]} (isolation $ISO; MemoryMax $(awk -v m="$mem" 'BEGIN{printf "%.1f GiB", m/1073741824}') per run)"
+  pick() { # pick DEV -> the index in Q of its next run
+    local j l ph wv d dev cpus cfg cond h
+    for j in "${!Q[@]}"; do
+      IFS=$'\t' read -r ph wv d dev cpus cfg cond h <<< "${Q[$j]}"
+      [ -f "$REAL/${d#$OUT/}/done" ] || [ -n "${DDONE[$j]:-}" ] && continue
+      case " ${FAILED[*]} ${BUSY[*]} " in *" $d "*) continue ;; esac
+      [ -z "${PIN[$cfg]:-}" ] || [ "${PIN[$cfg]}" = "$1" ] || continue
+      echo "$j"; return
+    done
+  }
+  while :; do
+    [ ${#DEVA[@]} -ge "$MINDEV" ] || die "only ${#DEVA[@]} device(s) left (--min-devices $MINDEV): see degraded.txt; fix them and run the same command again to resume"
+    for dev in "${DEVA[@]}"; do
+      [ -z "${BUSY[$dev]:-}" ] || continue
+      j=$(pick "$dev"); [ -n "$j" ] || continue
+      IFS=$'\t' read -r ph wv d x cpus cfg cond h <<< "${Q[$j]}"
+      echo "== $(date '+%F %T')  $cfg/$cond on $dev (CPUs ${DSET[$dev]})$( [ -z "${PIN[$cfg]:-}" ] && echo "; $cfg is pinned to $dev from now on")"
+      if [ -b "$dev" ]; then
+        if [ "$DRY" = 1 ]; then echo "   trim  $dev (nvme dsm --ad, whole namespace)"
+        else nvme_trim "$dev" || { mark_dead "$dev" "trim failed"; continue; }; fi
+      fi
+      PIN[$cfg]=$dev
+      if [ "$DRY" = 1 ]; then
+        echo "   drop the page cache of its traces; sleep $SETTLE"
+        echo "   start: $( [ "$ISO" = systemd ] && echo "systemd-run --scope -p AllowedCPUs=${DSET[$dev]} -p MemoryMax=$mem -p MemorySwapMax=0" || echo "taskset -c ${DSET[$dev]}") bash ${d#$OUT/}/cmd.sh"
+        BUSY[$dev]=$d; DDONE[$j]=1; continue
+      fi
+      cold_traces "$cfg"; sleep "$SETTLE"
+      nm=$(basename "$(readlink -f "$dev")")
+      [ -f "$d/config.json.in" ] && sed -e "s|@DEVNAME@|$nm|g" -e "s|@DEV@|$dev|g" "$d/config.json.in" > "$d/config.json"
+      rm -f "$d"/{out.log,bytes.log,ops.log,ops.log.gz,time.log,mon.csv,sys.csv,iostat.log*,mpstat.log*,killed,rc,pid,cpus_allowed}
+      echo "$dev" > "$d/dev"; devstate "$dev" "$d/smart_before.txt"
+      launch "$d" "${DSET[$dev]}" "$mem" "$(printf 'eval6-%s-%s-%s' "$EID" "$cfg-$cond" "$(date +%s%N)" | tr -c 'A-Za-z0-9:_.\n-' _)"
+      BUSY[$dev]=$d; RPID[$dev]=$(cat "$d/pid"); x=""
+      taskset -c "$RES" $PY "$HERE/eval6.py" mon --interval "$INTERVAL" --log-cap "$LOGCAP_B" --min-free "$MINFREE_B" \
+          --sets "$SETS;res=$RES" --sys "$d/sys.csv" "$d" > "$d/mon.log" 2>&1 & x="$x $!"
+      if [ -b "$dev" ] && command -v iostat >/dev/null; then taskset -c "$RES" iostat -dxmt -y "$nm" "$INTERVAL" > "$d/iostat.log" 2>&1 & x="$x $!"; fi
+      if command -v mpstat >/dev/null; then taskset -c "$RES" mpstat -P ALL "$MPINT" > "$d/mpstat.log" 2>&1 & x="$x $!"; fi
+      RBG[$dev]=$x; RUNNING=("${BUSY[@]}"); PIDS=("${RPID[@]}"); read -r -a BG <<< "${RBG[*]}"
+    done
+    [ ${#BUSY[@]} -gt 0 ] || break
+    if [ "$DRY" = 1 ]; then BUSY=(); continue; fi     # (a dry run takes every run to last as long)
+    wait -n 2>/dev/null
+    for dev in "${!RPID[@]}"; do
+      kill -0 "${RPID[$dev]}" 2>/dev/null && continue      # (still running, or not reaped yet: the next wait -n)
+      wait "${RPID[$dev]}"; rc=$?                          # bash keeps the status of a reaped job
+      d=${BUSY[$dev]}; echo "$rc" > "$d/rc"
+      for x in ${RBG[$dev]}; do kill "$x" 2>/dev/null; done; wait ${RBG[$dev]} 2>/dev/null
+      IFS=$'\t' read -r ph wv x x cpus cfg cond h < <(awk -F'\t' -v d="$d" '$3==d' "$OUT/runs.tsv")
+      devstate "$dev" "$d/smart_after.txt"
+      [ -b "$dev" ] || rm -f "$dev"          # a file device (tests): give the space back
+      unset "BUSY[$dev]" "RPID[$dev]" "RBG[$dev]"
+      if check_run "$d" "$cond" "$rc"; then echo "$h" > "$d/done"
+      elif grep -aqiE 'input/output error|i/o error' "$d/out.log" 2>/dev/null || ! dev_ok "$dev"; then mark_dead "$dev" "run $cfg/$cond failed and the device is not healthy"
+      else FAILED+=("$d"); fi
+      for x in ops.log iostat.log mpstat.log; do [ -f "$d/$x" ] && nice gzip -f "$d/$x"; done
+      RUNNING=("${BUSY[@]}"); PIDS=("${RPID[@]}"); read -r -a BG <<< "${RBG[*]}"
+    done
+  done
+  [ ${#FAILED[@]} -eq 0 ] || echo "== failed in this session (the next start runs them again): ${FAILED[*]#$OUT/}"
 }
 
 # ---------------------------------------------------------------- basic
@@ -442,14 +522,8 @@ if has calib; then
   if [ "$DRY" = 0 ]; then echo "== budget"; $PY "$HERE/eval6.py" budget -o "$OUT" --mem-margin "$MARGIN" | tee "$OUT/budget.txt"; fi
 fi
 if has main; then
-  if [ -n "$MEMMAX" ]; then MAIN_MEM=$MEMMAX
-  elif [ -f "$REAL/budget.json" ]; then   # a limit per config (memlim reads it from OUT)
-    $PY -c 'import json,sys; sys.exit(0 if json.load(open(sys.argv[1]))["ok"] else 1)' "$REAL/budget.json" || die "budget.json: the processes do not fit (see budget.txt); --mem-max to force"
-    [ "$OUT" = "$REAL" ] || cp "$REAL/budget.json" "$OUT/"
-  elif [ "$DRY" = 1 ]; then MAIN_MEM=$(( ROOM / ND )); echo "== main (dry run: no budget.json yet, the limit is shown as RAM/devices)"
-  else die "no budget.json in $OUT: run --phase calib first, or give --mem-max"; fi
   [ "$ISO" = systemd ] || [ "$DRY" = 1 ] || echo "   note: no memory limit without --isolation systemd"
-  phase_loop main
+  run_queue
   if [ "$DRY" = 0 ]; then echo "== summary ($OUT/summary.tsv)"; $PY "$HERE/eval6.py" summary -o "$OUT"; fi
 fi
 [ "$DRY" = 1 ] && echo && echo "dry run: configs and commands are in $OUT (nothing was written to a device)"
