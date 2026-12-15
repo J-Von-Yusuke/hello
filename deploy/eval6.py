@@ -228,6 +228,9 @@ def ru_divisor(ru, unit, want, lo=16 * MiB, hi=256 * MiB):
 
 
 # ------------------------------------------------------------------ plan
+SRC = ("sr", "sr_norein", "prop", "prop_nocap")    # the conditions in SR mode
+
+
 def gen(src, srcdir, cond, dev, a, info):
     """one condition of one config -> (config dict, notes)"""
     c, t = copy.deepcopy(src["cache_config"]), copy.deepcopy(src["test_config"])
@@ -251,7 +254,7 @@ def gen(src, srcdir, cond, dev, a, info):
     if "clean_regions" in info:  # the config's, capped (plan)
         c["navyCleanRegions"] = info["clean_regions"]
         c["navyCleanRegionThreads"] = min(int(c.get("navyCleanRegionThreads", 1)), info["clean_regions"] + 1)
-    if info["kv"] and cond in ("prop", "prop_nocap"):   # the proposed method has no BigHash for KV; the other conditions keep the config's
+    if info["kv"] and cond in SRC:   # KV: no BigHash in the SR conditions (sr, sr_norein, prop, prop_nocap); base / norein keep the config's
         c["navyBigHashSizePct"] = 0
     if a.fdp == "on":
         c.update({"navyEnableIoUring": True, "deviceEnableFDP": True, "navyQDepth": max(int(c.get("navyQDepth", 0)), 1)})
@@ -261,7 +264,7 @@ def gen(src, srcdir, cond, dev, a, info):
         c.pop("navyHitsReinsertionThreshold", None)
         c.pop("navyProbabilityReinsertionThreshold", None)
     p = {}
-    if cond in ("sr", "sr_norein", "prop", "prop_nocap"):
+    if cond in SRC:
         p["superRegion"] = {"sizeMB": a.sr_mb, "clean": a.clean_sr}   # FDP on: the RU size (RUAMW) replaces sizeMB
         if a.fdp == "sim":
             c.update({"navySimFdpPlacementHandles": 8, "navySimFdpRuSizeMB": a.sr_mb})
@@ -422,7 +425,7 @@ def plan(a):
         if not cc.get("navyHitsReinsertionThreshold") and not cc.get("navyProbabilityReinsertionThreshold"):
             W.append("%s: no reinsertion in the config: norein = base and sr_norein = sr (identical runs)" % nm)
         if kv and int(cc.get("navyBigHashSizePct", 0)) > 0:
-            c["notes"].append("KV: BigHash %s%% -> 0 in prop / prop_nocap only (the proposed method has no BigHash for KV; the other conditions keep it)" % cc["navyBigHashSizePct"])
+            c["notes"].append("KV: BigHash %s%% -> 0 in sr / sr_norein / prop / prop_nocap (base / norein keep it)" % cc["navyBigHashSizePct"])
         if a.fdp == "on" and not int(cc.get("navyQDepth", 0)):
             c["notes"].append("navyQDepth 0 -> 1 (FDP needs async IO)")
         # traces: where they live
@@ -682,7 +685,7 @@ def show(P, a, cfgs):
         tc = cfgs[i][1]["test_config"]
         m = mem_static(cc)
         thr = int(tc.get("numThreads", 0)) + int(cc.get("navyReaderThreads", 32)) + int(cc.get("navyWriterThreads", 32)) + int(cc.get("navyCleanRegionThreads", 1))
-        p(" %s  (%s, %s; %s)" % (c["name"], c["generator"] or "?", "KV: BigHash off in prop" if c["kv"] else "not KV",
+        p(" %s  (%s, %s; %s)" % (c["name"], c["generator"] or "?", "KV: BigHash off in the SR conditions" if c["kv"] else "not KV",
                                  "pinned to " + P["pins"][c["name"]] if c["name"] in P["pins"] else "on the first free device"))
         p("    DRAM %s  NVM %s  buffers %d x %dMiB  parcel %dMiB  hash tables %s  -> fixed %s / process" % (
             hum(m["dram"]), hum(c["nvm_mb"] * MiB), c["bufs"], int(cc.get("navyRegionSizeMB", 16)), c["parcel_mb"], hum(m["hashtable"]), hum(sum(m.values()))))

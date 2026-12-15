@@ -296,7 +296,7 @@ sudo ./eval6.sh -n -C configs.list -o ./ev1    # 一覧の on/off 表と、実�
 
 **Region と空き Region(全条件で同じ)**:SR モードは Region を RU の約数(16〜256MiB で設定値に最も近いもの)に書き換え、空きは `--clean-sr` 個の SR です。通常の CacheLib も同じ Region の大きさにします。`navyCleanRegions` は、元の config の値が `--clean-regions`(既定 4)以下ならそのまま、超えていれば 4 にします(たとえば 161 は、空き 21GB とバッファ 322 面の DRAM を使うので採りません)。`navyCleanRegionThreads` も、元の値が `navyCleanRegions + 1` 以下ならそのままです。バッファは `navyCleanRegions × 2` 面が下限なので、4 以下なら `--bufs 8` が全条件で共通に使えます。元の値が小さい config では、通常の CacheLib の空き(Region 数個)が SR モードの空き(SR 1 個)より小さくなります。元の config をなるべく変えないための選択です。RU の大きさは `nvme fdp configs` で読みます(読めなければ `--sr-mb`。`--ru-mb` で上書き)。計画の表示の `note:` に、変えた値が出ます。
 
-**BigHash**:KV 系の config(generator が `replay` / `binary-replay`。`--kv yes|no` で強制)でも、BigHash を 0 にするのは提案手法(`prop`、`prop_nocap`)だけです。通常の CacheLib 側(`base`、`norein`、`sr`、`sr_norein`)は config の `navyBigHashSizePct` のままです。KV 系でない config(`block-replay` など)は、どの条件でも変えません。
+**BigHash**:KV 系の config(generator が `replay` / `binary-replay`。`--kv yes|no` で強制)では、SR 単位の条件(`sr`、`sr_norein`、`prop`、`prop_nocap`)で BigHash を 0 にします。`base` と `norein` は config の `navyBigHashSizePct` のままです。KV 系でない config(`block-replay` など)は、どの条件でも変えません。
 
 6 条件で共通にそろえるもの: FDP on(`navyQDepth` が 0 なら 1)、バッファ数(`--bufs`。SR では SubRegion の大きさが変わることがあり、総量は少し変わります)、parcel、DRAM、スレッド数、`repeatTraceReplay` は false。永続化(`cacheDir`、`usePosixShm`)は外します(残っていれば WARN)。
 

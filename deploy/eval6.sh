@@ -67,7 +67,7 @@
 #   --calib-bytes SIZE|auto (auto = 1.25 x NVM: 300GiB for 240GiB; at least 64GiB, at most warmup)  --fdp on|off|sim (on)
 #   --bufs N (config's, else 30)  --parcel-mb N (config's; lowered when the batch does not fit)
 #   --kv auto|yes|no (auto: generator replay/binary-replay = KV; yes / no: force; for a KV config BigHash is off
-#                     in prop and prop_nocap only, the other conditions keep the config's)
+#                     in sr, sr_norein, prop and prop_nocap; base and norein keep the config's)
 #   --sr-mb N (1024; the RU size replaces it with --fdp on)  --clean-sr N (2)
 #   --ru-mb N (RU size for the Region / clean-region sizing; default: nvme fdp configs, else --sr-mb)
 #   --order size|list (size: the configs with the most trace bytes first; list: as given)
