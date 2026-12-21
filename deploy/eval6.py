@@ -9,17 +9,19 @@
   summary : bytes.log of every finished run -> OUT/summary.tsv
 """
 import glob
-import argparse, copy, hashlib, json, os, re, shlex, signal, stat, subprocess, sys, time
+import argparse, copy, hashlib, json, os, re, shlex, shutil, signal, stat, subprocess, sys, time
 
 MiB, GiB, TiB = 1 << 20, 1 << 30, 1 << 40
-CONDS = ["base", "norein", "sr", "sr_norein", "prop", "prop_nocap", "base_end"]
+CONDS = ["base", "norein", "sr", "sr_norein", "prop", "prop_nocap", "orig", "base_end"]
+DEF_CONDS = [x for x in CONDS if x != "orig"]   # orig only on request (--conds)
 DESC = {
-    "base": "the config as it is (original CacheLib)",
+    "base": "the config, NVM eviction Region-unit LRU in every condition (original CacheLib)",
     "norein": "the config, reinsertion off (Region-unit management only)",
-    "sr": "the config + SR-unit eviction (SR = RU)",
+    "sr": "the config + SR-unit eviction (SR = RU), its reinsertions to their own placement (--reinsert-placement)",
     "sr_norein": "the config + SR-unit eviction, reinsertion off",
     "prop": "the config + proposed method, Region LRU",
     "prop_nocap": "prop without the capacity allocation (no BMR protection)",
+    "orig": "the config as it is, its own NVM eviction algorithm (FIFO / segmented FIFO kept)",
     "base_end": "base again after the other conditions (order / SSD-state drift check)",
 }
 DRIFT = ("kops_s_warm", "hit_pct_warm", "nvm_hit_pct_warm", "byte_miss_pct_warm", "app_waf", "dev_waf_warm")
@@ -253,7 +255,7 @@ def gen(src, srcdir, cond, dev, a, info):
         c["navyRegionSizeMB"] = info["region_mb"]
     if "clean_regions" in info:  # the config's, capped (plan)
         c["navyCleanRegions"] = info["clean_regions"]
-        c["navyCleanRegionThreads"] = min(int(c.get("navyCleanRegionThreads", 1)), info["clean_regions"] + 1)
+        c["navyCleanRegionThreads"] = info["clean_threads"]      # common to every condition (--clean-threads)
     if info["kv"] and cond in SRC:   # KV: no BigHash in the SR conditions (sr, sr_norein, prop, prop_nocap); base / norein keep the config's
         c["navyBigHashSizePct"] = 0
     if a.fdp == "on":
@@ -268,6 +270,9 @@ def gen(src, srcdir, cond, dev, a, info):
         p["superRegion"] = {"sizeMB": a.sr_mb, "clean": a.clean_sr}   # FDP on: the RU size (RUAMW) replaces sizeMB
         if a.fdp == "sim":
             c.update({"navySimFdpPlacementHandles": 8, "navySimFdpRuSizeMB": a.sr_mb})
+    if cond == "sr" and (c.get("navyHitsReinsertionThreshold") or c.get("navyProbabilityReinsertionThreshold")):
+        # the config's own reinsertion policy decides (no cb); the kept objects go where prop's go
+        p["reinsertion"] = {"placement": a.reinsert_placement, "cb": False}
     if cond in ("prop", "prop_nocap"):
         p["classifier"] = dict({"type": "otsu"}, **kvparse(a.otsu))
         cb = (True if a.reinsert == "on" else kvparse(a.reinsert)) if a.reinsert else False
@@ -277,7 +282,8 @@ def gen(src, srcdir, cond, dev, a, info):
             c.pop("navyProbabilityReinsertionThreshold", None)
         if cond == "prop":
             p["capacity"] = dict({"policy": a.cap_policy}, **kvparse(a.cap_params))
-        c.pop("navySegmentedFifoSegmentRatio", None)   # Region-unit LRU
+    if cond != "orig":   # one eviction algorithm in every condition: Region-unit LRU (the SR conditions: per SR)
+        c.pop("navySegmentedFifoSegmentRatio", None)
     if p:
         c["proposed"] = p
     return {"cache_config": c, "test_config": t}
@@ -420,6 +426,8 @@ def plan(a):
         dropped = [k for k in cc if OURS.match(k)]
         if dropped:
             W.append("%s: proposed-method keys in the source config removed (the conditions set them): %s" % (nm, ", ".join(dropped)))
+        if "navySegmentedFifoSegmentRatio" in cc:
+            c["notes"].append("navySegmentedFifoSegmentRatio %s removed: LRU in every condition but orig" % cc["navySegmentedFifoSegmentRatio"])
         if tc.get("repeatTraceReplay"):
             c["notes"].append("repeatTraceReplay true -> false")
         if not cc.get("navyHitsReinsertionThreshold") and not cc.get("navyProbabilityReinsertionThreshold"):
@@ -460,14 +468,19 @@ def plan(a):
 
     # Region and clean regions: the SR mode takes its Region from the RU (the divisor nearest to the config's), in every
     # condition. navyCleanRegions stays as in the config unless it is above --clean-regions (4 = 8 in-memory buffers:
-    # navyCleanRegions x 2 is the lowest buffer count); navyCleanRegionThreads at most navyCleanRegions + 1
+    # navyCleanRegions x 2 is the lowest buffer count). navyCleanRegionThreads is --clean-threads in every condition;
+    # NavyConfig needs threads <= navyCleanRegions + 1, so navyCleanRegions is raised to threads - 1 where it is below
     ru_b = int(a.ru_mb) * MiB if a.ru_mb else (next((fdp_ru_bytes(d["path"]) for d in devs if d["blk"]), 0) if a.fdp == "on" else 0) or a.sr_mb * MiB
     for c, src in cfgs:
         want = int(src["cache_config"].get("navyRegionSizeMB", 16)) * MiB
         ocr = int(src["cache_config"].get("navyCleanRegions", 1))
-        c["clean_regions"] = cr = min(ocr, a.clean_regions)
+        c["clean_regions"] = cr = max(min(ocr, a.clean_regions), a.clean_threads - 1)
+        c["clean_threads"] = a.clean_threads
         if cr != ocr:
-            c["notes"].append("navyCleanRegions %d -> %d (cap --clean-regions; bufs >= %d)" % (ocr, cr, 2 * cr))
+            c["notes"].append("navyCleanRegions %d -> %d (cap --clean-regions %d, at least --clean-threads - 1; bufs >= %d)" % (ocr, cr, a.clean_regions, 2 * cr))
+        oct_ = int(src["cache_config"].get("navyCleanRegionThreads", 1))
+        if oct_ != a.clean_threads:
+            c["notes"].append("navyCleanRegionThreads %d -> %d (--clean-threads, every condition)" % (oct_, a.clean_threads))
         rg = ru_divisor(ru_b, max(max(d["lba"] for d in devs), 4096), want)
         if not rg:
             W.append("%s: RU %s has no divisor in [16, 256] MiB: the Region stays %s" % (c["name"], hum(ru_b), hum(want)))
@@ -486,6 +499,12 @@ def plan(a):
             if not nvm:
                 X.append("%s: nvmCacheSizeMB not set and %s is not a block device" % (c["name"], d["path"]))
         c["nvm_mb"] = nvm
+        # SuperRegion mode refuses to start below placements + clean SRs + 1 (prop: 2 otsu classes; ii adds 1, ii_per_hint 2)
+        srb = c.get("ru_b") or a.sr_mb * MiB
+        npl = {"ii": 3, "ii_per_hint": 4}.get(a.reinsert_placement, 2)
+        if nvm and nvm * MiB // srb - 1 < npl + a.clean_sr + 1 and any(x in SRC for x in a.conds.split(",")):
+            X.append("%s: NVM %s holds %d SRs of %s (one is metadata), the SR conditions need %d (placements %d + --clean-sr %d + 1)" % (
+                c["name"], hum(nvm * MiB), nvm * MiB // srb, hum(srb), npl + a.clean_sr + 2, npl, a.clean_sr))
         if d["blk"] and nvm * MiB > d["size"]:
             X.append("%s: nvmCacheSizeMB %s > device %s (%s)" % (c["name"], hum(nvm * MiB), d["path"], hum(d["size"])))
         if d["blk"] and nvm * MiB < 0.9 * d["size"]:
@@ -548,7 +567,7 @@ def plan(a):
         args = ["--json_test_config", rd_ + "/config.json",
                 "--progress", str(a.progress_sec), "--progress_stats_file", rd_ + "/time.log",
                 "--progress_bytes", str(pbytes), "--warmup_bytes", str(warm_b), "--stop_bytes", str(stop_b),
-                "--byte_axis_device", "--progress_bytes_stats_file", rd_ + "/bytes.log",
+                "--byte_axis_" + a.byte_axis, "--progress_bytes_stats_file", rd_ + "/bytes.log",
                 "--progress_ops", str(a.progress_ops), "--progress_ops_stats_file", rd_ + "/ops.log",
                 "--progress_poll_ms", "500", "--logtostderr"]   # every log line in out.log (no glog files in /tmp)
         if a.max_hours:
@@ -585,7 +604,7 @@ def plan(a):
             waves.append(wave)
 
     odev = dict((r["dir"], r["dev"]) for r in O.get("runs", []))
-    calib_conds = [x for x in (CONDS[:-1] if a.calib_conds == "all" else a.calib_conds.split(","))]
+    calib_conds = [x for x in ([x for x in CONDS if x != "base_end"] if a.calib_conds == "all" else a.calib_conds.split(","))]
     for x in calib_conds + a.conds.split(","):
         if x not in CONDS:
             die("unknown condition %s (%s)" % (x, " ".join(CONDS)))
@@ -704,7 +723,7 @@ def show(P, a, cfgs):
     if pr:
         p(" prop = %s" % json.dumps(pr))
     p("== measurement")
-    p(" warmup %s, stop %s (device bytes), stats every %s / %d ops / %ds" % (a.warmup, a.stop, a.progress_bytes, a.progress_ops, a.progress_sec))
+    p(" warmup %s, stop %s (%s bytes), stats every %s / %d ops / %ds" % (a.warmup, a.stop, "logical, user inserts only (no reinsertions)" if a.byte_axis == "user" else "device", a.progress_bytes, a.progress_ops, a.progress_sec))
     if a.calib:
         cal = sorted(set(hum(c["calib_b"]) for c in P["configs"]))
         p(" calibration: every config alone (conditions %s), then all devices at once (%s); %s written per run" % (
@@ -728,6 +747,50 @@ def cg_dir(pid):
     return None
 
 
+def stacks(pid, path):
+    """every thread's stack of a stuck run, before it is stopped (gdb if there, else the kernel's view)"""
+    out = ""
+    if shutil.which("gdb"):
+        try:
+            out = subprocess.run(["gdb", "-p", str(pid), "-batch", "-ex", "thread apply all bt"], stdout=subprocess.PIPE,
+                                 stderr=subprocess.STDOUT, timeout=300).stdout.decode("utf-8", "replace")
+        except (OSError, subprocess.SubprocessError) as e:
+            out = "gdb: %s\n" % e
+    for t in sorted(glob.glob("/proc/%d/task/*" % pid)):
+        out += "\n== task %s %s wchan=%s\n%s" % (os.path.basename(t), (rd(t + "/comm", "") or "").strip(),
+                                                rd(t + "/wchan", ""), rd(t + "/stack", "") or "")
+    open(path, "w").write(out)
+
+
+def watch(r, now, dw, a):
+    """watchdog of one run -> (mark, why) to stop it, or None.
+    FINAL in bytes.log and still alive after --exit-grace: stuck at exit; the data is complete
+    (mark hung_at_exit, the run stays valid). bytes.log, ops.log and the device writes all still for
+    --stall: stuck while running (mark killed: FAIL, measured again on resume). time.log / out.log do
+    not count: the time tracker writes on even when no op moves"""
+    b = r["dir"] + "/bytes.log"
+    n = 0
+    try:
+        n = os.path.getsize(b)
+        if n > r["boff"]:
+            with open(b, "rb") as f:
+                f.seek(max(0, r["boff"] - 16))
+                if b"[byte:FINAL]" in f.read() and r["final"] is None:
+                    r["final"] = now
+            r["boff"] = n
+    except OSError:
+        pass
+    sz = lambda x: os.path.getsize(r["dir"] + "/" + x) if os.path.exists(r["dir"] + "/" + x) else 0
+    prog = (n, sz("ops.log"), dw)
+    if prog != r["prog"]:
+        r["prog"], r["moved"] = prog, now
+    if r["final"] is not None and now - r["final"] > a.exit_grace:
+        return "hung_at_exit", "alive %.0fs after FINAL (> --exit-grace %.0fs)" % (now - r["final"], a.exit_grace)
+    if r["final"] is None and now - r["moved"] > a.stall:
+        return "killed", "stalled: no bytes.log / ops.log / device write for %.0fs (> --stall %.0fs)" % (now - r["moved"], a.stall)
+    return None
+
+
 def mon(a):
     runs = []
     for d in a.dirs:
@@ -736,7 +799,8 @@ def mon(a):
         f = open(d + "/mon.csv", "a")
         if f.tell() == 0:
             f.write("t_s,rss_kb,hwm_kb,threads,cpu_s,cg_mem_kb,cg_peak_kb,cg_oom_kills,dev_read_b,dev_write_b,logs_b\n")
-        runs.append({"dir": d, "pid": pid, "dev": dev, "f": f, "cg": None, "dead": not pid})
+        runs.append({"dir": d, "pid": pid, "dev": dev, "f": f, "cg": None, "dead": not pid,
+                     "boff": 0, "final": None, "prog": None, "moved": 0.0, "term": None})
     sets = [(s.split("=")[0], cpulist(s.split("=")[1])) for s in a.sets.split(";") if "=" in s]
     sf = open(a.sys, "a")
     if sf.tell() == 0:
@@ -778,6 +842,25 @@ def mon(a):
             dr, dw = disk.get(r["dev"], (0, 0))
             r["f"].write("%.0f,%d,%d,%d,%.1f,%d,%d,%d,%d,%d,%d\n" % (now, g("VmRSS"), g("VmHWM"), g("Threads"), cpu, cm, cp, oom, dr, dw, logs))
             r["f"].flush()
+            if r["term"] is not None:   # stopped by the watchdog: SIGKILL if SIGTERM is not enough
+                if now - r["term"] > 30:
+                    try:
+                        os.kill(r["pid"], signal.SIGKILL)
+                    except OSError:
+                        pass
+                continue
+            w = watch(r, now, dw, a)
+            if w:
+                mark, why = w
+                print("   WATCHDOG %s: %s -> stacks in hang_bt.txt, SIGTERM" % (r["dir"], why), flush=True)
+                stacks(r["pid"], r["dir"] + "/hang_bt.txt")
+                open(r["dir"] + "/" + mark, "w").write(why + "\n")
+                r["term"] = time.time() - t0
+                try:
+                    os.kill(r["pid"], signal.SIGTERM)
+                except OSError:
+                    pass
+                continue
             why = None
             if logs > a.log_cap:
                 why = "log files %s > --log-cap %s" % (hum(logs), hum(a.log_cap))
@@ -988,7 +1071,7 @@ def val(lines, label, sect=None):
 
 def summary(a):
     P = json.load(open(os.path.join(a.out, "plan.json")))
-    cols = ["phase", "company", "type", "config", "cond", "device", "state", "elapsed_h", "dev_TiB", "Mops", "kops_s_warm", "hit_pct_warm",
+    cols = ["phase", "company", "type", "config", "cond", "device", "state", "elapsed_h", "user_TiB", "dev_TiB", "Mops", "kops_s_warm", "hit_pct_warm",
             "nvm_hit_pct_warm", "byte_miss_pct_warm", "hit_pct_cum", "app_waf", "dev_waf_cum", "dev_waf_warm",
             "rss_peak_GiB", "cpu_cores_avg", "threads_max", "reinsertions", "sr_reclaims"]
     rows = []
@@ -1003,6 +1086,8 @@ def summary(a):
             state = "done (trace ended before stop)"
         if "FINAL" in B and "WARMUP" not in B:
             state += ", no WARMUP"
+        if os.path.exists(d + "/hung_at_exit"):
+            state += ", hung at exit"
         F = B.get("FINAL", ({}, []))
         Wb = B.get("WARMUP", ({}, []))
         h = F[0]
@@ -1020,7 +1105,7 @@ def summary(a):
         f3 = lambda x: "" if x is None else "%.3f" % x
         cf = next((c for c in P["configs"] if c["name"] == r["cfg"]), {})
         rows.append([r["phase"], cf.get("company") or "-", cf.get("type") or "-", r["cfg"], r["cond"], os.path.basename(rd(d + "/dev", "") or r["dev"]), state, "%.2f" % (g("elapsed") / 3600),
-                     "%.2f" % (g("nvmDeviceB") / TiB), "%.1f" % g("ops"),
+                     "%.3f" % (g("nvmUserB") / TiB), "%.3f" % (g("nvmDeviceB") / TiB), "%.1f" % g("ops"),
                      "%.1f" % (ow / dtw / 1e3) if ow and dtw > 0 else "",
                      f2(val(F[1], "Hit Ratio", "Since Warmup")), f2(val(F[1], "NVM Hit Ratio", "Since Warmup")), bm,
                      f2(val(F[1], "Hit Ratio")), f3(phys / logi if phys and logi else None), f3(nand / phys if nand and phys else None),
@@ -1084,7 +1169,7 @@ def main():
     p.add_argument("-L", "--cachelib", required=True)
     p.add_argument("--dry-run", action="store_true")
     p.add_argument("--fdp", choices=["on", "off", "sim"], default="on")
-    p.add_argument("--conds", default=",".join(CONDS))
+    p.add_argument("--conds", default=",".join(DEF_CONDS))
     p.add_argument("--calib-conds", default="base,prop")
     p.add_argument("--calib-bytes", default="auto")
     p.add_argument("--warmup", default="1TiB")
@@ -1093,20 +1178,22 @@ def main():
     p.add_argument("--progress-ops", type=int, default=1000000)
     p.add_argument("--progress-sec", type=int, default=600)
     p.add_argument("--max-hours", type=float, default=0)
-    p.add_argument("--bufs", type=int, default=0)
+    p.add_argument("--bufs", type=int, default=16)
     p.add_argument("--parcel-mb", type=int, default=0)
     p.add_argument("--kv", choices=["auto", "yes", "no"], default="auto")
     p.add_argument("--sr-mb", type=int, default=1024)
-    p.add_argument("--clean-sr", type=int, default=2)
+    p.add_argument("--clean-sr", type=int, default=4)
     p.add_argument("--ru-mb", type=int, default=0)
     p.add_argument("--clean-regions", type=int, default=4)
+    p.add_argument("--clean-threads", type=int, default=4)
+    p.add_argument("--byte-axis", choices=["user", "device"], default="user")
     p.add_argument("--calib", action="store_true")
     p.add_argument("--order", choices=["size", "list"], default="size")
     p.add_argument("--otsu", default="bins=1/hold=4/band=2")
     p.add_argument("--cap-policy", default="ghost_gradient")
     p.add_argument("--cap-params", default="w=0/ff=0/move=4")
     p.add_argument("--reinsert", default="lambda=0/base=marg")
-    p.add_argument("--reinsert-placement", default="pi")
+    p.add_argument("--reinsert-placement", default="ii_per_hint")
     p.add_argument("--reserve-cores", type=int, default=1)
     p.add_argument("--cpusets", default="")
     p.add_argument("--mem-reserve", default="16GiB")
@@ -1114,6 +1201,8 @@ def main():
     p.add_argument("--interval", type=float, default=10)
     p.add_argument("--log-cap", type=int, default=30 * GiB)
     p.add_argument("--min-free", type=int, default=20 * GiB)
+    p.add_argument("--exit-grace", type=float, default=600)
+    p.add_argument("--stall", type=float, default=2400)
     p.add_argument("--sets", default="")
     p.add_argument("--sys", required=True)
     p.add_argument("dirs", nargs="+")

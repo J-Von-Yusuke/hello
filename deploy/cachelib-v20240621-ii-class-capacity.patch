@@ -1,0 +1,103 @@
+diff --git a/cachelib/navy/block_cache/BlockCache.cpp b/cachelib/navy/block_cache/BlockCache.cpp
+--- a/cachelib/navy/block_cache/BlockCache.cpp
++++ b/cachelib/navy/block_cache/BlockCache.cpp
+@@ -369,6 +369,15 @@
+           CapacityPolicyConfig{config.capacityPolicy, config.capacityFloors}));
+     }
+   }
++  if (reinsertPlacement_ == 3) {
++    // II per hint: placement h + c holds class c's reinsertions, so it is
++    // class c's capacity (other placements, e.g. a foreign one, keep their id)
++    std::vector<uint16_t> cls(numPriorities_);
++    for (uint16_t p = 0; p < numPriorities_; p++) {
++      cls[p] = p >= numHints_ && p < 2 * numHints_ ? p - numHints_ : p;
++    }
++    regionManager_.setPlacementClasses(std::move(cls));
++  }
+   if (regionManager_.superRegionMode()) {
+     regionManager_.setSubRegionReclaimedCallback(
+         [this](bool last) { drainDeferred(last); });
+diff --git a/cachelib/navy/block_cache/RegionManager.cpp b/cachelib/navy/block_cache/RegionManager.cpp
+--- a/cachelib/navy/block_cache/RegionManager.cpp
++++ b/cachelib/navy/block_cache/RegionManager.cpp
+@@ -232,6 +232,11 @@
+   capPolicy_ = std::move(p);
+ }
+ 
++void RegionManager::setPlacementClasses(std::vector<uint16_t> cls) {
++  std::lock_guard<TimedMutex> lock{cleanRegionsMutex_};
++  plClass_ = std::move(cls);
++}
++
+ uint32_t RegionManager::ownedSRs(uint16_t placement) const {
+   std::lock_guard<TimedMutex> lock{cleanRegionsMutex_};
+   return placement < owned_.size() ? owned_[placement] : 0;
+@@ -303,13 +308,26 @@
+     const RegionId v = policy_->evict(); // LRU / FIFO / SFIFO
+     return v.valid() ? int64_t{superRegionOf(v)} : -1;
+   }
+-  std::vector<uint32_t> sealed(owned_.size(), 0); // evictable SRs
++  // the policy works on capacity classes (setPlacementClasses)
++  auto cls = [this](uint32_t p) -> uint32_t {
++    return p < plClass_.size() ? plClass_[p] : p;
++  };
++  uint32_t nc = 0;
++  for (uint32_t p = 0; p < owned_.size(); p++) {
++    nc = std::max(nc, cls(p) + 1);
++  }
++  std::vector<uint32_t> owned(nc, 0), sealed(nc, 0); // sealed = evictable
++  std::vector<uint64_t> evicted(nc, 0);
++  for (uint32_t p = 0; p < owned_.size(); p++) {
++    owned[cls(p)] += owned_[p];
++    evicted[cls(p)] += evictedPl_[p];
++  }
+   for (uint32_t sr = 0; sr < numSRs_; sr++) {
+     if (srInPool_[sr] && srOwner_[sr] >= 0) {
+-      sealed[srOwner_[sr]]++;
++      sealed[cls(static_cast<uint32_t>(srOwner_[sr]))]++;
+     }
+   }
+-  capPolicy_->observe(CapacitySnapshot{numSRs_, owned_, evictedPl_, sealed});
++  capPolicy_->observe(CapacitySnapshot{numSRs_, owned, evicted, sealed});
+   const bool onSealed = capPolicy_->floorOnSealed();
+   auto key = [this](uint32_t sr) -> uint64_t {
+     if (sfifoSel_) { // lowest segment first, oldest within the segment
+@@ -319,10 +337,12 @@
+                    : srSealSeq_[sr];
+   };
+   auto isProtected = [&](uint32_t sr) {
+-    const int32_t p = srOwner_[sr];
+-    return p >= 0 &&
+-           (onSealed ? sealed[p] : owned_[p]) <=
+-               capPolicy_->floorFraction(static_cast<uint16_t>(p)) * numSRs_;
++    if (srOwner_[sr] < 0) {
++      return false;
++    }
++    const uint32_t c = cls(static_cast<uint32_t>(srOwner_[sr]));
++    return (onSealed ? sealed[c] : owned[c]) <=
++           capPolicy_->floorFraction(static_cast<uint16_t>(c)) * numSRs_;
+   };
+   int64_t best = -1, bestUnprotected = -1;
+   for (uint32_t sr = 0; sr < numSRs_; sr++) {
+diff --git a/cachelib/navy/block_cache/RegionManager.h b/cachelib/navy/block_cache/RegionManager.h
+--- a/cachelib/navy/block_cache/RegionManager.h
++++ b/cachelib/navy/block_cache/RegionManager.h
+@@ -292,6 +292,10 @@
+   // eviction policy is LRU) instead of by the EvictionPolicy object.
+   void setCapacityPolicy(std::shared_ptr<CapacityPolicy> p);
+   uint32_t ownedSRs(uint16_t placement) const;
++  // capacity classes: the capacity policy sees placement p as class cls[p]
++  // (default: p). II per hint gives a class's reinsertion placement to the
++  // class, so its floor and its ghost gradient count both placements
++  void setPlacementClasses(std::vector<uint16_t> cls);
+ 
+   // a reinserted object with `hits` hits was written into region `rid`
+   // (feeds the SR's representative hit count for its SFIFO segment)
+@@ -446,6 +450,7 @@
+   std::vector<int32_t> srOwner_;     // placement owning the SR, -1 = free
+   std::vector<uint32_t> owned_;      // per placement
+   std::vector<uint64_t> evictedPl_;  // per placement
++  std::vector<uint16_t> plClass_;    // per placement: capacity class
+   std::vector<uint8_t> srInPool_;    // sealed, eviction candidate
+   std::vector<uint64_t> srSealSeq_;
+   std::unique_ptr<std::atomic<uint64_t>[]> srLastAccess_;

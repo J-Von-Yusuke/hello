@@ -25,12 +25,15 @@
 # and run again). Before every run its device gets an NVMe Trim (nvme dsm, not blkdiscard), the page cache of
 # its trace files is dropped, and the script waits --settle seconds.
 #
-# conditions (all with FDP on, the same buffers / parcels / DRAM / threads):
-#   base        the config as it is                      norein      base, reinsertion off
+# conditions (all with FDP on, the same buffers / parcels / DRAM / threads; NVM eviction is Region-unit LRU
+# in every condition but orig: the config's FIFO / segmented FIFO is replaced, so only the unit differs):
+#   base        the config, LRU                          norein      base, reinsertion off
 #   sr          base + SR-unit eviction (SR = RU)        sr_norein   sr, reinsertion off
 #   prop        base + proposed method, Region LRU       prop_nocap  prop without capacity allocation
 #   base_end    base again, always the last wave: base_end - base = the order (SSD wear / temperature /
 #               state) + run-to-run noise; summary prints it next to the condition effects
+#   orig        the config as it is (its own eviction algorithm); only when --conds names it,
+#               e.g. --conds base,norein,sr,sr_norein,prop,prop_nocap,orig,base_end
 #
 # options of this script                       (defaults)
 #   -c FILE            a cachebench config (repeat; 3 devices -> batches of 3)
@@ -57,29 +60,41 @@
 # Files made under sudo go back to the user who ran sudo when the script ends (also on errors / --kill);
 # ops.log and the iostat / mpstat logs of a finished run are gzipped.
 #   --log-cap SIZE     a run whose logs grow past this is stopped (30GiB)
+#   --exit-grace SEC   watchdog: a run still alive SEC after its FINAL statistics is stuck at exit: its thread stacks go
+#                      to hang_bt.txt, it is stopped and marked hung_at_exit; the data is complete, so it counts (WARN) (600)
+#   --stall SEC        watchdog: bytes.log, ops.log and the device writes all still for SEC: stuck while running;
+#                      stacks to hang_bt.txt, stopped, FAIL (measured again on resume). Raise it for a trace that loads
+#                      long before the first op (2400)
 #   --min-free SIZE    every run stops when the output disk has less free (20GiB)
 #   --mem-max SIZE     memory limit of every run in main ((RAM - reserve) / devices)
 #   --mem-margin X     calib only: limit of a config = its largest calibration peak RSS x X + 2GiB (1.2)
 #   --min-devices N    stop when fewer devices are left (1)
 # options passed to the planner (eval6.py plan)
 #   --warmup 1TiB --stop 15TiB --progress-bytes 50GiB --progress-ops 1000000 --progress-sec 600
-#   --max-hours H (0 = none)  --conds LIST (the 6 + base_end)  --calib-conds LIST|all (base,prop)
+#   --max-hours H (0 = none)  --conds LIST (the 6 + base_end; orig on request)  --calib-conds LIST|all (base,prop)
 #   --calib-bytes SIZE|auto (auto = 1.25 x NVM: 300GiB for 240GiB; at least 64GiB, at most warmup)  --fdp on|off|sim (on)
-#   --bufs N (config's, else 30)  --parcel-mb N (config's; lowered when the batch does not fit)
+#   --bufs N (16; 0 = the config's, else 30)  --parcel-mb N (config's; lowered when the batch does not fit)
 #   --kv auto|yes|no (auto: generator replay/binary-replay = KV; yes / no: force; for a KV config BigHash is off
 #                     in sr, sr_norein, prop and prop_nocap; base and norein keep the config's)
-#   --sr-mb N (1024; the RU size replaces it with --fdp on)  --clean-sr N (2)
+#   --sr-mb N (1024; the RU size replaces it with --fdp on)  --clean-sr N (4)
 #   --ru-mb N (RU size for the Region / clean-region sizing; default: nvme fdp configs, else --sr-mb)
 #   --order size|list (size: the configs with the most trace bytes first; list: as given)
-#   --clean-regions N (4: navyCleanRegions of the config if it is not above N, else N; navyCleanRegionThreads <= it + 1)
-#   --otsu S --cap-policy S --cap-params S --reinsert S --reinsert-placement S  (as verify_prop.sh)
+#   --clean-regions N (4: navyCleanRegions of the config if it is not above N, else N; raised to --clean-threads - 1)
+#   --clean-threads N (4: navyCleanRegionThreads in every condition, whatever the config says)
+#   --byte-axis user|device (user: --warmup / --stop / --progress-bytes count the logical bytes of user inserts,
+#                     reinsertions not included, so every condition does the same user work; device: device bytes)
+#   --otsu S --cap-policy S --cap-params S --reinsert S  (as verify_prop.sh)
+#   --reinsert-placement ii_per_hint|ii|pi (ii_per_hint: prop writes the kept objects of class c to c's own
+#                     reinsertion placement: new inserts never wait for them, and the capacity allocation counts that
+#                     placement as class c's; ii: one shared reinsertion placement (classes mixed, outside the
+#                     capacity allocation); pi: into the same class, new inserts wait for the rewrites)
 #   --reserve-cores N (1)  --cpusets "A;B;C"  --mem-reserve SIZE (16GiB)
 set -uo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"; PY=python3
 export PYTHONDONTWRITEBYTECODE=1          # no root-owned __pycache__ next to the scripts
 CL="$HOME/cachelib-ru"; DEVS="/dev/nvme0n1 /dev/nvme1n1 /dev/nvme2n1"; OUT=""; PHASES=all; DRY=0; YES=0
 ISO=auto; SETTLE=10; BASIC="./eval6-basic-$(hostname -s 2>/dev/null || echo host)"; REDO=0; FIOSEC=60; FIOSIZE=64G
-INTERVAL=10; MPINT=60; KILL=0; LOGCAP=30GiB; MINFREE=20GiB; MEMMAX=""; MARGIN=1.2; MINDEV=1; FDP=on; PYA=()
+INTERVAL=10; MPINT=60; KILL=0; LOGCAP=30GiB; MINFREE=20GiB; EXITGRACE=600; STALL=2400; MEMMAX=""; MARGIN=1.2; MINDEV=1; FDP=on; PYA=()
 die() { echo "ERROR: $*" >&2; exit 2; }
 need() { [ $# -ge 2 ] || die "$1 needs a value"; }
 while [ $# -gt 0 ]; do
@@ -103,12 +118,14 @@ while [ $# -gt 0 ]; do
     --kill) KILL=1 ;;
     --log-cap) need "$@"; LOGCAP="$2"; shift ;;
     --min-free) need "$@"; MINFREE="$2"; shift ;;
+    --exit-grace) need "$@"; EXITGRACE="$2"; shift ;;
+    --stall) need "$@"; STALL="$2"; shift ;;
     --mem-max) need "$@"; MEMMAX="$2"; shift ;;
     --mem-margin) need "$@"; MARGIN="$2"; shift ;;
     --min-devices) need "$@"; MINDEV="$2"; shift ;;
     --fdp) need "$@"; FDP="$2"; PYA+=(--fdp "$2"); shift ;;
     --warmup|--stop|--progress-bytes|--progress-ops|--progress-sec|--max-hours|--conds|--calib-conds|--calib-bytes|\
-    --order|--bufs|--parcel-mb|--kv|--sr-mb|--clean-sr|--ru-mb|--clean-regions|--otsu|--cap-policy|--cap-params|--reinsert|--reinsert-placement|\
+    --order|--bufs|--parcel-mb|--kv|--sr-mb|--clean-sr|--ru-mb|--clean-regions|--clean-threads|--byte-axis|--otsu|--cap-policy|--cap-params|--reinsert|--reinsert-placement|\
     --reserve-cores|--cpusets|--mem-reserve) need "$@"; PYA+=("$1" "$2"); shift ;;
     -h|--help) awk 'NR>2 && /^#/{print; next} NR>2{exit}' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) die "unknown option: $1 (-h)" ;;
@@ -298,7 +315,9 @@ launch() { # launch DIR CPUS MEMBYTES UNIT
 }
 check_run() { # check_run DIR COND RC -> one line
   local d=$1 c=$2 rc=$3 s="" r=PASS
-  [ "$rc" = 0 ] || { r=FAIL; s="$s rc=$rc"; }
+  if [ -f "$d/hung_at_exit" ] && grep -aq '\[byte:FINAL\]' "$d/bytes.log" 2>/dev/null; then
+    r=WARN; s="$s HUNG-AT-EXIT(stopped by the watchdog, rc=$rc; data complete; stacks in hang_bt.txt)"
+  else [ "$rc" = 0 ] || { r=FAIL; s="$s rc=$rc"; }; fi
   [ -f "$d/killed" ] && { r=FAIL; s="$s killed($(cat "$d/killed"))"; }
   oom=$(tail -1 "$d/mon.csv" 2>/dev/null | cut -d, -f8); [ "${oom:-0}" -gt 0 ] 2>/dev/null && { r=FAIL; s="$s OOM-killed"; }
   grep -aq '\[byte:WARMUP\]' "$d/bytes.log" 2>/dev/null && s="$s warmup" || { [ "$r" = PASS ] && r=WARN; s="$s no-WARMUP"; }
@@ -352,13 +371,13 @@ run_wave() { # run_wave WAVE
       echo "   start $cfg/$cond on $dev, CPUs $cpus: $( [ "$ISO" = systemd ] && echo "systemd-run --scope -p AllowedCPUs=$cpus -p MemoryMax=$mem -p MemorySwapMax=0" || echo "taskset -c $cpus") bash ${d#$OUT/}/cmd.sh"
       continue
     fi
-    rm -f "$d"/{out.log,bytes.log,ops.log,ops.log.gz,time.log,mon.csv,killed,rc,pid,cpus_allowed}
+    rm -f "$d"/{out.log,bytes.log,ops.log,ops.log.gz,time.log,mon.csv,killed,hung_at_exit,hang_bt.txt,rc,pid,cpus_allowed}
     echo "$dev" > "$d/dev"; devstate "$dev" "$d/smart_before.txt"
     launch "$d" "$cpus" "$mem" "$(printf 'eval6-%s-%s-%s' "$EID" "$w" "$(date +%s%N)" | tr -c 'A-Za-z0-9:_.\n-' _)"
     dirs+=("$d"); RUNNING=("${dirs[@]}")
   done
   [ "$DRY" = 1 ] && return 0
-  taskset -c "$RES" $PY "$HERE/eval6.py" mon --interval "$INTERVAL" --log-cap "$LOGCAP_B" --min-free "$MINFREE_B" \
+  taskset -c "$RES" $PY "$HERE/eval6.py" mon --interval "$INTERVAL" --log-cap "$LOGCAP_B" --min-free "$MINFREE_B" --exit-grace "$EXITGRACE" --stall "$STALL" \
       --sets "$SETS;res=$RES" --sys "$wd/sys.csv" "${dirs[@]}" > "$wd/mon.log" 2>&1 & local MON=$!; BG+=($MON)
   local names; names=$(for x in "${devs[@]}"; do [ -b "$x" ] && basename "$(readlink -f "$x")"; done | tr '\n' ' ')
   if [ -n "$names" ] && command -v iostat >/dev/null; then taskset -c "$RES" iostat -dxmt -y $names "$INTERVAL" > "$wd/iostat.log" 2>&1 & BG+=($!); fi
@@ -425,11 +444,11 @@ run_queue() {
       cold_traces "$cfg"; sleep "$SETTLE"
       nm=$(basename "$(readlink -f "$dev")")
       [ -f "$d/config.json.in" ] && sed -e "s|@DEVNAME@|$nm|g" -e "s|@DEV@|$dev|g" "$d/config.json.in" > "$d/config.json"
-      rm -f "$d"/{out.log,bytes.log,ops.log,ops.log.gz,time.log,mon.csv,sys.csv,iostat.log*,mpstat.log*,killed,rc,pid,cpus_allowed}
+      rm -f "$d"/{out.log,bytes.log,ops.log,ops.log.gz,time.log,mon.csv,sys.csv,iostat.log*,mpstat.log*,killed,hung_at_exit,hang_bt.txt,rc,pid,cpus_allowed}
       echo "$dev" > "$d/dev"; devstate "$dev" "$d/smart_before.txt"
       launch "$d" "${DSET[$dev]}" "$mem" "$(printf 'eval6-%s-%s-%s' "$EID" "$cfg-$cond" "$(date +%s%N)" | tr -c 'A-Za-z0-9:_.\n-' _)"
       BUSY[$dev]=$d; RPID[$dev]=$(cat "$d/pid"); x=""
-      taskset -c "$RES" $PY "$HERE/eval6.py" mon --interval "$INTERVAL" --log-cap "$LOGCAP_B" --min-free "$MINFREE_B" \
+      taskset -c "$RES" $PY "$HERE/eval6.py" mon --interval "$INTERVAL" --log-cap "$LOGCAP_B" --min-free "$MINFREE_B" --exit-grace "$EXITGRACE" --stall "$STALL" \
           --sets "$SETS;res=$RES" --sys "$d/sys.csv" "$d" > "$d/mon.log" 2>&1 & x="$x $!"
       if [ -b "$dev" ] && command -v iostat >/dev/null; then taskset -c "$RES" iostat -dxmt -y "$nm" "$INTERVAL" > "$d/iostat.log" 2>&1 & x="$x $!"; fi
       if command -v mpstat >/dev/null; then taskset -c "$RES" mpstat -P ALL "$MPINT" > "$d/mpstat.log" 2>&1 & x="$x $!"; fi
@@ -524,7 +543,8 @@ fi
 if has main; then
   [ "$ISO" = systemd ] || [ "$DRY" = 1 ] || echo "   note: no memory limit without --isolation systemd"
   run_queue
-  if [ "$DRY" = 0 ]; then echo "== summary ($OUT/summary.tsv)"; $PY "$HERE/eval6.py" summary -o "$OUT"; fi
+  if [ "$DRY" = 0 ]; then echo "== summary ($OUT/summary.tsv)"; $PY "$HERE/eval6.py" summary -o "$OUT"
+    echo "== report ($OUT/report: final.csv, series.csv, report.html)"; $PY "$HERE/eval6_report.py" "$OUT" -o "$OUT/report" || echo "   WARN report failed (rerun: $HERE/eval6_report.py $OUT)"; fi
 fi
 [ "$DRY" = 1 ] && echo && echo "dry run: configs and commands are in $OUT (nothing was written to a device)"
 exit 0

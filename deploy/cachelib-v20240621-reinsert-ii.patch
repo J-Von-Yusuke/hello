@@ -1,0 +1,28 @@
+diff --git a/cachelib/navy/block_cache/BlockCache.cpp b/cachelib/navy/block_cache/BlockCache.cpp
+--- a/cachelib/navy/block_cache/BlockCache.cpp
++++ b/cachelib/navy/block_cache/BlockCache.cpp
+@@ -436,8 +436,10 @@
+   // (RegionFlash rewrites the kept objects into the freed space first).
+   // Without this, new inserts take the space the reclaim adopted for them
+   // and the parked rewrites are dropped (n=1 on w01: 81% dropped).
++  // II (reinsertPlacement 2/3): rewrites go to their own placement and never
++  // take this placement's space, so only PI / original rewrites hold inserts
+   auto& parked = parked_[std::min<uint16_t>(priority, 15)];
+-  const bool cbOn = ru_ && ru_->cb;
++  const bool cbOn = ru_ && ru_->cb && reinsertPlacement_ <= 1;
+   auto mustWait = [&] {
+     return parked.load(std::memory_order_acquire) > 0 ||
+            (cbOn && regionManager_.rewritesPending(priority) > 0);
+@@ -1027,9 +1029,10 @@
+           : std::min<uint16_t>(lr.currentHits(), numPriorities_ - 1);
+   if (reinsertPlacement_ != 0 || cb != nullptr) {
+     // placement is a size/hint class: never promote across classes
+-    // (n=cb: always its own class, RegionFlash class=keep)
++    // (cb without a placement: its own class, RegionFlash class=keep)
+     const uint16_t cur = cls;
+-    if (reinsertPlacement_ == 1 || cb != nullptr) {
++    if (reinsertPlacement_ == 1 ||
++        (cb != nullptr && reinsertPlacement_ == 0)) {
+       priority = cur; // PI: the SR currently open for the same PID
+     } else if (reinsertPlacement_ == 2) {
+       priority = numPriorities_ - 1; // II: the shared isolation PID

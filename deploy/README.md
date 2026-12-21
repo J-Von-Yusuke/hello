@@ -20,13 +20,17 @@ clone → submodule(全履歴)→ パッチ適用 → `contrib/build.sh -j -T`(�
 
 パッチを当てて `cachebench` だけを再ビルドします(数分)。既に当たっていれば何もしません。HEAD が `c5c0d9b` でなければ止まります。
 
-パッチは次の 3 本で、この順に当たります(2b、2c)。
+パッチは次の 7 本で、この順に当たります(2b、2c)。
 
 | パッチ | 内容 |
 |---|---|
 | `cachelib-v20240621-ru-stats-ruogc.patch` | 本体(ru-stats に ru-otsu-ghost-cb-adm を足したもの。SR の二重回収の修正も入っています) |
 | `cachelib-v20240621-fix-otsu-replay.patch` | piecewise- / block-replay の修正と、追加カウンタ(2b) |
 | `cachelib-v20240621-proposed-config.patch` | 提案手法の設定を JSON の入れ子で書く(2c)、篩の既定を `fill=0` に |
+| `cachelib-v20240621-reinsert-ii.patch` | 提案手法の再挿入(cb)を II 配置にも書けるように。II では新規挿入が書き直しを待たない |
+| `cachelib-v20240621-user-logical.patch` | 再挿入を含まないユーザー分の logical 書込量(`navy_bc_user_logical_written`)と、それで止める `--byte_axis_user` |
+| `cachelib-v20240621-shutdown-quiesce.patch` | 終了時の固まりの修正。BlockCache は破棄の前に回収スレッドを止める(回収中の再挿入が、先に破棄された allocator を使って永久に待つことがあった) |
+| `cachelib-v20240621-ii-class-capacity.patch` | `ii_per_hint` で、クラス c の再挿入用の配置をクラス c の容量として数える(容量配分の下限と ghost gradient がクラス単位になる) |
 
 **古い版が入っていても、手で外す必要はありません。** `install.sh` が、次を `git apply -R` で自動的に外してから当て直します。
 
@@ -241,6 +245,17 @@ sudo ./verify_prop.sh -d /dev/nvme1n1 --fdp on -c 240GiB -s 300GB -W my_metakv.j
 - `WARN navy_bc_sr_no_buffer` / `sr_no_free` は、バッファや空き SR を待った回数があるという意味で、エラーではありません(WARP の既定で数万回は普通です)。多いと ops/s が下がります。`--bufs` や `--clean-sr` を増やすと減ります。
 - WARP(模擬 FDP SSD、SFIFO 中心)で、CleanSR 1〜8、clean-threads 1〜8、負荷スレッド 2〜32、バッファ 4〜30 を試し、エラーも WAF の増加も出ませんでした。変わるのは、待つ回数と ops/s だけです。実機では未確認です。
 
+## 3f0. スクリプトが動く環境かの確認(`check_env.sh`)
+
+計測マシンにこの `deploy/` を置いたら、最初に流します。SSD には触れません(SSD 側は次の `preflight.sh`)。
+
+```bash
+./check_env.sh -L ~/cachelib-ru              # 静的な確認(1 分以内)
+sudo ./check_env.sh -L ~/cachelib-ru --run   # + /dev/shm 上で eval6.sh を 3 条件(base, sr, prop)実行し、レポートまで作る(1〜2 分、空き 5GiB)
+```
+
+確認すること:スクリプトが呼ぶコマンド(bash 4 以上、python3 3.6 以上、nvme、systemd-run、sysstat、fio)、全スクリプトの構文と改行コード(Windows から写すと CRLF になり bash が動かない)、CacheLib の木が「v20240621 + `install.sh` の 7 本のパッチ」と一致するか(付録パッチが入っていれば見分けます)、cachebench がそのソースより新しいか、ライブラリが解決できて起動するか、`eval6.sh -n` が通り、sr の再挿入が ii_per_hint になっているか、prop の設定が回収スレッド 4・バッファ 16・ii_per_hint・空き SR 4・LRU・ユーザー logical での停止になっているか。見張り(`eval6.py mon`)が、偽の試験で「最終統計のあとで固まった」「途中で止まった」を見分けて止めるか(root 不要、約 15 秒)。`--run` では、実際に止まる位置が `nvmUserB` であること、ii_per_hint で `navy_bc_insert_wait_rewrite` が 0 であること、sr の再挿入が自分の配置(配置 1)に入ること、`eval6_report.py` の出力ができることも見ます。`--keep` で出力を残します。
+
 ## 3f. 実験前の検証(`preflight.sh`)
 
 マシン(kernel、nvme-cli、cachebench のパッチ)、SSD(FDP 対応、`nvme fdp configs` の RU nominal size、RUH status、統計)、設定(SR 数、clean threads の範囲、RAM に収まるか)を、デバイスに書かずに確認します。
@@ -284,17 +299,20 @@ sudo ./eval6.sh -n -C configs.list -o ./ev1    # 一覧の on/off 表と、実�
 - 出力の名前は `会社-種類-ファイル名`(例:`main/Meta-KV-kvcache_202401/prop/`)、`summary.tsv` には company と type の列が付きます。
 - 測定済みの出力先に DRY RUN を流しても、その中身は変えません(`-o/dry-run/` に書きます)。測定済みの試験の `config.json` / `cmd.sh` は、本番でも書き直しません。
 
+**追い出しの方式は全条件で共通**:config の `navySegmentedFifoSegmentRatio`(FIFO / 分割 FIFO)を外し、どの条件も LRU にします(SR の条件では SR 単位、ほかは Region 単位)。条件の差は「削除の単位」と「再挿入」だけになります。config のままの方式で測りたいときは、`--conds` に `orig` を加えます。
+
 | 条件 | 内容 |
 |---|---|
-| `base` | config のまま(通常の CacheLib) |
+| `base` | config + LRU(通常の CacheLib) |
 | `norein` | `base` から再挿入を外す(Region 単位の管理だけ) |
-| `sr` | `base` + SR 単位の削除(SR = RU。RU の大きさは CacheLib が RUAMW から読む)。ほかは config のまま |
+| `sr` | `base` + SR 単位の削除(SR = RU。RU の大きさは CacheLib が RUAMW から読む)。再挿入は config の方針(`navyHitsReinsertionThreshold` など)が判定し、書く先は `prop` と同じ規則(`--reinsert-placement`。既定 `ii_per_hint` で配置 1)なので、新規挿入は書き直しを待ちません。config に再挿入がなければ何もしません。ほかは config のまま |
 | `sr_norein` | `sr` から再挿入を外す |
-| `prop` | `base` + 提案手法(SR、Otsu の分類、ghost による容量配分、cb の再挿入)。追い出しは Region 単位 LRU。再挿入は cb だけが判定するので、config の `navyHitsReinsertionThreshold` / `navyProbabilityReinsertionThreshold` は消します(使われないため。`--reinsert ""` で cb を外したときは残し、それが判定します) |
+| `prop` | `base` + 提案手法(SR、Otsu の分類、ghost による容量配分、cb の再挿入)。再挿入は既定でクラスごとの再挿入用の配置(`--reinsert-placement ii_per_hint`。クラス 0, 1 に対して配置 2, 3)に書くので、新規挿入は書き直しを待ちません。容量配分はその配置を元のクラスの容量として数えます(`ii-class-capacity` パッチ)。`ii` は全クラス共有の再挿入用の配置で、クラスが混ざり容量配分の外になります。`pi` は同じクラスに書き、新規挿入が書き直しを待ちます(`navy_bc_insert_wait_rewrite`)。`ii_per_hint` は配置を 4 つ使うので、SR は「配置 4 + `--clean-sr` + 1」個以上必要です(足りなければ計画で FAIL)。再挿入は cb だけが判定するので、config の `navyHitsReinsertionThreshold` / `navyProbabilityReinsertionThreshold` は消します(使われないため。`--reinsert ""` で cb を外したときは残し、それが判定します) |
 | `prop_nocap` | `prop` から容量配分を外す(BMR 保護なし) |
+| `orig` | config のまま(config の追い出し方式も)。`--conds` に書いたときだけ |
 | `base_end` | `base` をもう一度、その config の最後に。`base_end` − `base` は「順番だけ」で変わった量(SSD の摩耗・温度・状態など)。`summary` が各条件の効果と並べて `drift.tsv` に出し、効果の 25% を超えると LARGE と表示します(その大きさの条件差は、順番と実行ごとのばらつきから区別できない、の意味。1 回の再測定では順番とばらつきは分けられません)。要らなければ `--conds` から外します |
 
-**Region と空き Region(全条件で同じ)**:SR モードは Region を RU の約数(16〜256MiB で設定値に最も近いもの)に書き換え、空きは `--clean-sr` 個の SR です。通常の CacheLib も同じ Region の大きさにします。`navyCleanRegions` は、元の config の値が `--clean-regions`(既定 4)以下ならそのまま、超えていれば 4 にします(たとえば 161 は、空き 21GB とバッファ 322 面の DRAM を使うので採りません)。`navyCleanRegionThreads` も、元の値が `navyCleanRegions + 1` 以下ならそのままです。バッファは `navyCleanRegions × 2` 面が下限なので、4 以下なら `--bufs 8` が全条件で共通に使えます。元の値が小さい config では、通常の CacheLib の空き(Region 数個)が SR モードの空き(SR 1 個)より小さくなります。元の config をなるべく変えないための選択です。RU の大きさは `nvme fdp configs` で読みます(読めなければ `--sr-mb`。`--ru-mb` で上書き)。計画の表示の `note:` に、変えた値が出ます。
+**Region と空き Region(全条件で同じ)**:SR モードは Region を RU の約数(16〜256MiB で設定値に最も近いもの)に書き換え、空きは `--clean-sr` 個の SR です。通常の CacheLib も同じ Region の大きさにします。`navyCleanRegions` は、元の config の値が `--clean-regions`(既定 4)以下ならそのまま、超えていれば 4 にします(たとえば 161 は、空き 21GB とバッファ 322 面の DRAM を使うので採りません)。`navyCleanRegionThreads` も、元の値が `navyCleanRegions + 1` 以下ならそのままです。回収スレッド `navyCleanRegionThreads` は `--clean-threads`(既定 4)で全条件共通です(CacheLib の制約で `navyCleanRegions` は 3 以上に上げます)。バッファは `--bufs`(既定 16)で全条件共通です(下限は `navyCleanRegions × 2`。14 以上で `navy_bc_sr_no_buffer` が 0 になった測定に合わせています)。空き SR は `--clean-sr`(既定 4)です。元の値が小さい config では、通常の CacheLib の空き(Region 数個)が SR モードの空き(SR 1 個)より小さくなります。元の config をなるべく変えないための選択です。RU の大きさは `nvme fdp configs` で読みます(読めなければ `--sr-mb`。`--ru-mb` で上書き)。計画の表示の `note:` に、変えた値が出ます。
 
 **BigHash**:KV 系の config(generator が `replay` / `binary-replay`。`--kv yes|no` で強制)では、SR 単位の条件(`sr`、`sr_norein`、`prop`、`prop_nocap`)で BigHash を 0 にします。`base` と `norein` は config の `navyBigHashSizePct` のままです。KV 系でない config(`block-replay` など)は、どの条件でも変えません。
 
@@ -309,13 +327,14 @@ sudo ./eval6.sh -n -C configs.list -o ./ev1    # 一覧の on/off 表と、実�
 
 **縮退と再開**:開始時に応答しない SSD、Trim や fio に失敗した SSD、I/O エラーで試験が失敗しその後応答しない SSD は外し(`degraded.txt`)、残りで続けます。外した SSD に固定されていた config は、別の SSD に移ります(済んだ試験は残します)。止めたあとは同じコマンドで再開し、済んだ試験(`done`)は測り直しません。旧版(波の方式)で済んだ試験も、そのまま使います。設定が変わった済みの試験(たとえば `navyCleanRegions` の規則が変わった)は、`試験.stale-ハッシュ` に名前を変えて残し、測り直します。
 
-計測区間:warmup 1TiB、stop 15TiB(装置に書いたバイト)、統計は 50GiB ごと / 1M ops ごと / 10 分ごと(`bytes.log` / `ops.log` / `time.log`)。FINAL ブロックには、累積と Warmup 後の両方が入ります。結果の一覧は `summary.tsv` です(Warmup 後のヒット率、byteMiss、スループット、デバイス WAF、ピーク RSS、平均 CPU 使用コア数)。
+計測区間:warmup 1TiB、stop 15TiB(ユーザーの挿入で書いた logical バイト。再挿入の書き直しは含みません。CacheLib の `navy_bc_logical_written` は再挿入も数えるので、ユーザー分だけの `navy_bc_user_logical_written` を足しています(`cachelib-v20240621-user-logical.patch`)。全条件が同じ量のユーザー書込で終わります。`--byte-axis device` で以前のデバイス書込量の基準に戻せます)、統計は 50GiB ごと / 1M ops ごと / 10 分ごと(`bytes.log` / `ops.log` / `time.log`)。FINAL ブロックには、累積と Warmup 後の両方が入ります。結果の一覧は `summary.tsv` です(Warmup 後のヒット率、byteMiss、スループット、デバイス WAF、ピーク RSS、平均 CPU 使用コア数)。続けて `eval6_report.py` が `OUT/report/` に集計とグラフを作ります。`final.csv`(1 試験 1 行。base 比、再試行の内訳 `sr_no_free` / `sr_no_buffer` / `insert_wait_rewrite` を含む)、`series.csv`(区間ごとの値。縦長の形式)、`report.html`(棒グラフ、再試行の内訳、設定ごとの時間変化)です。途中の結果や別の出力先でも、`./eval6_report.py OUT [OUT ...] -o DIR` で作り直せます(`--x user` で横軸をユーザーの logical 書込量に、`--x bytes` でデバイス書込量に。`--extra REGEX` で集める counter を追加)。
 
 **資源の分け方と記録**
 - CPU:オンラインの CPU だけを、物理コア単位で 3 等分します(SMT の兄弟を別の試験に分けない)。先頭の 1 コア(`--reserve-cores`)と余りは OS と監視用です。NUMA ノードが分かれていれば、SSD と同じノードの組を割り当てます。
 - メモリ:systemd の scope で `MemoryMax`(上限を超えたらそのプロセスだけが止まる)、`MemorySwapMax=0`、`TasksMax=infinity`(スレッド数の上限を外す)。systemd が無ければ `taskset` だけ(メモリ上限なし、WARN)。
 - 記録:プロセスごとに RSS・ピーク RSS・スレッド数・CPU 時間・cgroup のメモリ・SSD の読み書きバイト(`mon.csv`)、システム全体の空きメモリ・各 CPU 組の使用率(試験ごとの `sys.csv`)、あれば `iostat` と `mpstat`、実行前後の `nvme smart-log`。
-- 安全装置:ログが `--log-cap`(30GiB)を超えた試験、出力先の空きが `--min-free`(20GiB)を下回ったときは止めます。Ctrl-C は自分が起動したプロセスだけを止めます。終わった試験には設定のハッシュを残し、別の設定の結果に上書きしません。再起動で nvme の番号が入れ替わったら(シリアル番号で照合)止まります。各試験の終わりに、終了コード、Warmup と Stop の到達、FDP が有効か、SR と容量配分が条件どおりか、NAND 書込量(デバイス WAF の元。FDP 統計の MBMW)が取れたかを判定し、PASS / WARN / FAIL を出します。
+- 安全装置:ログが `--log-cap`(30GiB)を超えた試験、出力先の空きが `--min-free`(20GiB)を下回ったときは止めます。
+- 固まった試験の見張り(`eval6.py mon`):bytes.log に最終統計(`[byte:FINAL]`)が出てから `--exit-grace`(600 秒)たっても終わらない試験は、終了処理で固まったとみなします。全スレッドのスタックを `hang_bt.txt` に残して止め、`hung_at_exit` を付けます。データはそろっているので、試験は WARN(`HUNG-AT-EXIT`)として済み(`done`)にし、summary の state に `hung at exit` と出ます。最終統計の前に、bytes.log・ops.log・デバイスへの書込がどれも `--stall`(2400 秒)のあいだ増えなければ、途中で固まったとみなします。スタックを残して止め、`killed` を付けて FAIL にします(再開すると測り直します)。time.log と out.log は、処理が止まっていても時間ごとに伸びるので数えません。最初の操作の前にトレースの読み込みが長い config では、`--stall` を上げてください。スタックは gdb があれば gdb で、なければ `/proc/PID/task/*/stack` で取ります。Ctrl-C は自分が起動したプロセスだけを止めます。終わった試験には設定のハッシュを残し、別の設定の結果に上書きしません。再起動で nvme の番号が入れ替わったら(シリアル番号で照合)止まります。各試験の終わりに、終了コード、Warmup と Stop の到達、FDP が有効か、SR と容量配分が条件どおりか、NAND 書込量(デバイス WAF の元。FDP 統計の MBMW)が取れたかを判定し、PASS / WARN / FAIL を出します。
 
 **止める・再開する・権限**
 - 途中で止めたいとき(別の端末から):`sudo ./eval6.sh --kill -o ./ev1`。本体と、本体が起動したもの(cachebench の scope、fio、監視、iostat)だけを止めます(他の実験の scope は名前で区別)。止めた試験には `killed`、出力先に `stopped.txt` を残し、done は付けません。同じコマンドで再開すると、止めた試験から測り直します。Ctrl-C でも同じです。

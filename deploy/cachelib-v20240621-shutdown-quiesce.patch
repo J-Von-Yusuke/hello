@@ -1,0 +1,82 @@
+diff --git a/cachelib/navy/block_cache/BlockCache.cpp b/cachelib/navy/block_cache/BlockCache.cpp
+--- a/cachelib/navy/block_cache/BlockCache.cpp
++++ b/cachelib/navy/block_cache/BlockCache.cpp
+@@ -117,6 +117,9 @@
+ }
+ 
+ BlockCache::~BlockCache() {
++  // members go in reverse order: allocator_ before regionManager_, whose
++  // workers may still run a reclaim that reinserts through allocator_
++  regionManager_.quiesce();
+   ruogc::Engine* mine = ru_.get();
+   ruogc::gEngine.compare_exchange_strong(mine, nullptr);
+   std::lock_guard<std::mutex> g{registryMutex()};
+diff --git a/cachelib/navy/block_cache/RegionManager.cpp b/cachelib/navy/block_cache/RegionManager.cpp
+--- a/cachelib/navy/block_cache/RegionManager.cpp
++++ b/cachelib/navy/block_cache/RegionManager.cpp
+@@ -373,6 +373,9 @@
+ }
+ 
+ void RegionManager::scheduleVictimsLocked(std::vector<uint32_t>& toReclaim) {
++  if (stopping_) {
++    return;
++  }
+   while (srFree_.size() + srReclaimsOutstanding_ < numCleanSRs_ &&
+          srSealedN_ > 0) {
+     const int64_t v = pickVictimLocked();
+@@ -755,7 +758,7 @@
+       status = OpenStatus::Retry;
+     }
+     auto plannedClean = cleanRegions_.size() + reclaimsOutstanding_;
+-    if (plannedClean < numCleanRegions_) {
++    if (plannedClean < numCleanRegions_ && !stopping_) {
+       newSched = numCleanRegions_ - plannedClean;
+       reclaimsOutstanding_ += newSched;
+     }
+@@ -1215,6 +1218,23 @@
+   }
+ }
+ 
++void RegionManager::quiesce() {
++  {
++    std::lock_guard<TimedMutex> lock{cleanRegionsMutex_};
++    stopping_ = true;
++  }
++  // a running reclaim may have queued work on a worker drained before it:
++  // drain until no reclaim is left, then once more for the flushes they queued
++  for (int pass = 0; pass < 64; pass++) {
++    drain();
++    std::lock_guard<TimedMutex> lock{cleanRegionsMutex_};
++    if (srReclaimsOutstanding_ == 0 && reclaimsOutstanding_ == 0) {
++      break;
++    }
++  }
++  drain();
++}
++
+ void RegionManager::flush() {
+   drain(); // Flush any pending reclaims
+   device_.flush();
+diff --git a/cachelib/navy/block_cache/RegionManager.h b/cachelib/navy/block_cache/RegionManager.h
+--- a/cachelib/navy/block_cache/RegionManager.h
++++ b/cachelib/navy/block_cache/RegionManager.h
+@@ -346,6 +346,11 @@
+   // Finish all pending jobs
+   void drain();
+ 
++  // Before the owner (BlockCache) goes away: schedule no more reclaims and
++  // wait for the running ones, which call back into the owner's allocator
++  // and index (reinsertion)
++  void quiesce();
++
+   // Schedules region reclaim job to create a clean region
+   void startReclaim();
+ 
+@@ -414,6 +419,7 @@
+   std::vector<RegionId> srRetry_; // per placement, region to hand out again
+   std::vector<uint32_t> srSealedCnt_; // per SR, regions finished
+   uint32_t srReclaimsOutstanding_{0};
++  bool stopping_{false}; // quiesce(): no new reclaims
+   // victim adoption: while SR x is reclaimed, its first srCursor_[x]
+   // subRegions are already empty; a placement that finds no free SR adopts x
+   // as its open SR and may use those subRegions (reinsertions never overtake

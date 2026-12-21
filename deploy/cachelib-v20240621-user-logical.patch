@@ -1,0 +1,135 @@
+diff --git a/cachelib/cachebench/cache/Cache.h b/cachelib/cachebench/cache/Cache.h
+--- a/cachelib/cachebench/cache/Cache.h
++++ b/cachelib/cachebench/cache/Cache.h
+@@ -1394,6 +1394,8 @@
+     double bcLogicalBytes = lookup("navy_bc_logical_written");
+     ret.numNvmLogicalBytesWritten =
+         static_cast<size_t>(bhLogicalBytes + bcLogicalBytes);
++    ret.numNvmUserLogicalBytesWritten = static_cast<size_t>(
++        bhLogicalBytes + lookup("navy_bc_user_logical_written"));
+     ret.nvmReadLatencyMicrosP50 = lookup("navy_device_read_latency_us_p50");
+     ret.nvmReadLatencyMicrosP90 = lookup("navy_device_read_latency_us_p90");
+     ret.nvmReadLatencyMicrosP99 = lookup("navy_device_read_latency_us_p99");
+diff --git a/cachelib/cachebench/cache/CacheStats.h b/cachelib/cachebench/cache/CacheStats.h
+--- a/cachelib/cachebench/cache/CacheStats.h
++++ b/cachelib/cachebench/cache/CacheStats.h
+@@ -84,6 +84,8 @@
+   uint64_t numNvmBytesWritten{0};
+   uint64_t numNvmNandBytesWritten{0};
+   uint64_t numNvmLogicalBytesWritten{0};
++  // logical bytes of user inserts (BigHash + BlockCache without reinsertions)
++  uint64_t numNvmUserLogicalBytesWritten{0};
+ 
+   uint64_t numNvmItemRemovedSetSize{0};
+ 
+diff --git a/cachelib/cachebench/main.cpp b/cachelib/cachebench/main.cpp
+--- a/cachelib/cachebench/main.cpp
++++ b/cachelib/cachebench/main.cpp
+@@ -60,6 +60,9 @@
+ DEFINE_string(progress_bytes_stats_file, "", "byte axis output file");
+ DEFINE_bool(byte_axis_device, false,
+             "byte axis counts device bytes instead of logical bytes");
++DEFINE_bool(byte_axis_user, false,
++            "byte axis counts the logical bytes of user inserts only "
++            "(logical without reinsertions)");
+ DEFINE_uint64(progress_ops, 0, "op axis: progress every X ops");
+ DEFINE_uint64(warmup_ops, 0, "op axis: WARMUP block at X ops");
+ DEFINE_uint64(stop_ops, 0, "op axis: graceful stop at X ops");
+@@ -186,6 +189,7 @@
+                                    FLAGS_stop_ops,
+                                    FLAGS_progress_ops_stats_file};
+     tc.byteUseDevice = FLAGS_byte_axis_device;
++    tc.byteUseUser = FLAGS_byte_axis_user;
+     tc.pollMs = std::max<uint64_t>(FLAGS_progress_poll_ms, 1);
+     tc.stopGraceSec = FLAGS_stop_grace_seconds;
+     tc.placementMergeAtOps = FLAGS_placement_merge_at_ops;
+diff --git a/cachelib/cachebench/runner/ProgressTracker.cpp b/cachelib/cachebench/runner/ProgressTracker.cpp
+--- a/cachelib/cachebench/runner/ProgressTracker.cpp
++++ b/cachelib/cachebench/runner/ProgressTracker.cpp
+@@ -113,6 +113,7 @@
+     return (elapsedNs + 500'000'000ULL) / 1'000'000'000ULL;
+   case TrackerConfig::kByte:
+     return cfg_.byteUseDevice ? st.numNvmBytesWritten
++           : cfg_.byteUseUser ? st.numNvmUserLogicalBytesWritten
+                               : st.numNvmLogicalBytesWritten;
+   default:
+     return tp.ops;
+@@ -135,10 +136,12 @@
+   auto [hr, ramHr, nvmHr] = st.getHitRatios(s.prev);
+   auto line = folly::sformat(
+       "{} [{}:{}] {}={}{} elapsed={:.1f}s ops={:.2f}M nvmLogicalB={} "
+-      "nvmDeviceB={} Hit Ratio {:6.2f}% (RAM {:6.2f}%, NVM {:6.2f}%)",
++      "nvmDeviceB={} nvmUserB={} Hit Ratio {:6.2f}% (RAM {:6.2f}%, NVM "
++      "{:6.2f}%)",
+       buf, kAxisName[axis], tag, kAxisName[axis], v, kAxisUnit[axis],
+       elapsedNs / 1e9, tp.ops / 1e6, st.numNvmLogicalBytesWritten,
+-      st.numNvmBytesWritten, hr, ramHr, nvmHr);
++      st.numNvmBytesWritten, st.numNvmUserLogicalBytesWritten, hr, ramHr,
++      nvmHr);
+   if (axis == TrackerConfig::kTime) {
+     std::cout << line << std::endl; // original stdout behaviour
+   }
+diff --git a/cachelib/cachebench/runner/ProgressTracker.h b/cachelib/cachebench/runner/ProgressTracker.h
+--- a/cachelib/cachebench/runner/ProgressTracker.h
++++ b/cachelib/cachebench/runner/ProgressTracker.h
+@@ -31,7 +31,8 @@
+ 
+ // Progress/warmup/stop on three independent axes. 0 disables a field.
+ //   kTime : seconds since test start
+-//   kByte : NVM bytes written (logical by default, device if byteUseDevice)
++//   kByte : NVM bytes written (logical by default, device if byteUseDevice,
++//           user inserts only if byteUseUser: logical without reinsertions)
+ //   kOp   : total ops completed (all threads)
+ // Each axis writes to its own file. A stop on any axis ends the run
+ // gracefully (not an abort); the first axis to reach its stop wins (= OR).
+@@ -46,6 +47,7 @@
+   enum Axis { kTime = 0, kByte = 1, kOp = 2, kNumAxes = 3 };
+   std::array<TrackerAxisConfig, kNumAxes> axes{};
+   bool byteUseDevice{false};
++  bool byteUseUser{false};
+   uint64_t pollMs{1000}; // sampling period when byte/op axes are active
+   // example use of the placement control API: at this op count route every
+   // hint to placement 0 and close the other placements (0 = off)
+diff --git a/cachelib/navy/block_cache/BlockCache.cpp b/cachelib/navy/block_cache/BlockCache.cpp
+--- a/cachelib/navy/block_cache/BlockCache.cpp
++++ b/cachelib/navy/block_cache/BlockCache.cpp
+@@ -479,6 +479,9 @@
+   // After allocation a region is opened for writing. Until we close it, the
+   // region would not be reclaimed and index never gets an invalid entry.
+   const auto status = writeEntry(addr, slotSize, hk, value);
++  if (status == Status::Ok) {
++    userLogicalWrittenCount_.add(hk.key().size() + value.size());
++  }
+   auto newObjSizeHint = encodeSizeHint(slotSize);
+   if (status == Status::Ok) {
+     const auto lr = index_.insert(
+@@ -1328,6 +1331,7 @@
+   allocErrorCount_.set(0);
+   allocRetryCount_.set(0);
+   logicalWrittenCount_.set(0);
++  userLogicalWrittenCount_.set(0);
+   holeCount_.set(0);
+   holeSizeTotal_.set(0);
+   usedSizeBytes_.set(0);
+@@ -1454,6 +1458,8 @@
+           CounterVisitor::CounterType::RATE);
+   visitor("navy_bc_logical_written", logicalWrittenCount_.get(),
+           CounterVisitor::CounterType::RATE);
++  visitor("navy_bc_user_logical_written", userLogicalWrittenCount_.get(),
++          CounterVisitor::CounterType::RATE);
+   visitor("navy_bc_hole_count", holeCount_.get());
+   visitor("navy_bc_hole_bytes", holeSizeTotal_.get());
+   visitor("navy_bc_used_size_bytes", usedSizeBytes_.get());
+diff --git a/cachelib/navy/block_cache/BlockCache.h b/cachelib/navy/block_cache/BlockCache.h
+--- a/cachelib/navy/block_cache/BlockCache.h
++++ b/cachelib/navy/block_cache/BlockCache.h
+@@ -581,6 +581,9 @@
+   mutable AtomicCounter allocErrorCount_;
+   mutable AtomicCounter allocRetryCount_;
+   mutable AtomicCounter logicalWrittenCount_;
++  // logical bytes of user inserts only (logicalWrittenCount_ also counts
++  // reinsertions, which writeEntry writes too)
++  mutable AtomicCounter userLogicalWrittenCount_;
+   // TODO: deprecate hole count and hole size when we have
+   //       confirmed usedSizeBytes is working correctly in prod
+   mutable AtomicCounter holeCount_;
