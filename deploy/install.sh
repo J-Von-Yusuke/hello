@@ -16,6 +16,7 @@
 #   user-logical      navy_bc_user_logical_written + --byte_axis_user (byte axis = user inserts, no reinsertions)
 #   shutdown-quiesce  BlockCache waits for running reclaims before its allocator goes (a hang at exit)
 #   ii-class-capacity ii_per_hint: the capacity policy counts class c's reinsertion placement as class c
+#   reinsert-dropped  navy_bc_reinsert_dropped_bytes: kept by the reinsertion policy, evicted for lack of a free Region
 # A tree that has an older version of them (the old ru-stats patch, an earlier build of these
 # files) is brought back with `git apply -R` first: no need to undo anything by hand.
 # The appendix patches (bighash-sr, sfifo) are not installed, but one that is already in the
@@ -27,7 +28,7 @@ set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
 V=cachelib-v20240621
-OURS=("$HERE/$V-ru-stats-ruogc.patch" "$HERE/$V-fix-otsu-replay.patch" "$HERE/$V-proposed-config.patch" "$HERE/$V-reinsert-ii.patch" "$HERE/$V-user-logical.patch" "$HERE/$V-shutdown-quiesce.patch" "$HERE/$V-ii-class-capacity.patch")
+OURS=("$HERE/$V-ru-stats-ruogc.patch" "$HERE/$V-fix-otsu-replay.patch" "$HERE/$V-proposed-config.patch" "$HERE/$V-reinsert-ii.patch" "$HERE/$V-user-logical.patch" "$HERE/$V-shutdown-quiesce.patch" "$HERE/$V-ii-class-capacity.patch" "$HERE/$V-reinsert-dropped.patch")
 OPT=("$HERE/$V-appendix-bighash-sr.patch" "$HERE/$V-appendix-sfifo.patch")
 LEGACY="$HERE/$V-ru-stats.patch"
 TAG=v20240621

@@ -12,10 +12,14 @@ import glob
 import argparse, copy, hashlib, json, os, re, shlex, shutil, signal, stat, subprocess, sys, time
 
 MiB, GiB, TiB = 1 << 20, 1 << 30, 1 << 40
-CONDS = ["base", "norein", "sr", "sr_norein", "prop", "prop_nocap", "orig", "base_end"]
-DEF_CONDS = [x for x in CONDS if x != "orig"]   # orig only on request (--conds)
+MAIN = ["base", "norein", "sr", "sr_norein", "prop", "prop_nocap", "base_end"]   # the evaluation: 6 conditions + the drift check
+EXTRA = ["orig", "base_cr16", "base_nobh"]       # one question each, after MAIN, only for the configs it applies to (why_skip)
+CONDS = MAIN + EXTRA
+CR_EXTRA = 16                                    # base_cr16: navyCleanRegions
 DESC = {
     "base": "the config, NVM eviction Region-unit LRU in every condition (original CacheLib)",
+    "base_cr16": "base with 16 clean Regions (configs with reinsertion): its reinsertions find a free Region, as in the SR mode",
+    "base_nobh": "base without BigHash (KV configs with BigHash only): what dropping BigHash alone does",
     "norein": "the config, reinsertion off (Region-unit management only)",
     "sr": "the config + SR-unit eviction (SR = RU), its reinsertions to their own placement (--reinsert-placement)",
     "sr_norein": "the config + SR-unit eviction, reinsertion off",
@@ -233,6 +237,20 @@ def ru_divisor(ru, unit, want, lo=16 * MiB, hi=256 * MiB):
 SRC = ("sr", "sr_norein", "prop", "prop_nocap")    # the conditions in SR mode
 
 
+def why_skip(c, src, cond):
+    """an extra condition that would repeat base for this config -> the reason, else "" """
+    cc = src["cache_config"]
+    if cond == "orig" and not cc.get("navySegmentedFifoSegmentRatio"):
+        return "no navySegmentedFifoSegmentRatio, the config is LRU already"
+    if cond == "base_nobh" and not (c["kv"] and int(cc.get("navyBigHashSizePct", 0)) > 0):
+        return "no BigHash in the config" if c["kv"] else "not a KV config"
+    if cond == "base_cr16" and not (cc.get("navyHitsReinsertionThreshold") or cc.get("navyProbabilityReinsertionThreshold")):
+        return "no reinsertion in the config"
+    if cond == "base_cr16" and c["clean_regions"] >= CR_EXTRA:
+        return "base has %d clean Regions" % c["clean_regions"]
+    return ""
+
+
 def gen(src, srcdir, cond, dev, a, info):
     """one condition of one config -> (config dict, notes)"""
     c, t = copy.deepcopy(src["cache_config"]), copy.deepcopy(src["test_config"])
@@ -256,7 +274,9 @@ def gen(src, srcdir, cond, dev, a, info):
     if "clean_regions" in info:  # the config's, capped (plan)
         c["navyCleanRegions"] = info["clean_regions"]
         c["navyCleanRegionThreads"] = info["clean_threads"]      # common to every condition (--clean-threads)
-    if info["kv"] and cond in SRC:   # KV: no BigHash in the SR conditions (sr, sr_norein, prop, prop_nocap); base / norein keep the config's
+    if cond == "base_cr16":
+        c.update({"navyCleanRegions": CR_EXTRA, "navyNumInmemBuffers": max(info["bufs"], 2 * CR_EXTRA)})
+    if info["kv"] and cond in SRC + ("base_nobh",):   # KV: no BigHash in base_nobh and the SR conditions; base / norein keep the config's
         c["navyBigHashSizePct"] = 0
     if a.fdp == "on":
         c.update({"navyEnableIoUring": True, "deviceEnableFDP": True, "navyQDepth": max(int(c.get("navyQDepth", 0)), 1)})
@@ -359,6 +379,21 @@ def load_list(path, W, X):
     return {"file": os.path.abspath(path), "dir": cdir, "companies": sw["M"], "types": sw["T"], "rows": rows}, on
 
 
+def follow_ssds(O, devs):
+    """the records of an earlier plan name SSDs by /dev path, which a reboot may give to another SSD: find them
+    again by serial number (+ namespace). -> ({name in the records: name now}, {serial/ns: name}) for this plan.
+    An SSD that is not given now and whose old name went to another one is recorded as gone:<serial/ns>"""
+    key = lambda serial, name: "%s/%s" % (serial, (re.search(r"n\d+$", name) or [""])[0])
+    known = dict(O.get("ssd") or dict((key(d["serial"], d["name"]), d["path"]) for d in O.get("devices", []) if d.get("serial")))
+    now = dict((key(d["serial"], d["name"]), d["path"]) for d in devs if d["serial"])
+    move = {}
+    for k, old in known.items():
+        new = now.get(k) or ("gone:" + k if old in now.values() else old)
+        if new != old:
+            move[old] = new
+    return move, dict(((k, move.get(v, v)) for k, v in known.items()), **now)
+
+
 def plan(a):
     out = os.path.abspath(a.out)
     os.makedirs(out, exist_ok=True)
@@ -376,13 +411,12 @@ def plan(a):
         elif a.fdp == "on":
             X.append("%s is not a block device: --fdp on needs NVMe FDP namespaces" % d["path"])
     prev = os.path.abspath(a.prev or out)      # the experiment (a dry run of it writes elsewhere and only reads it)
-    old = os.path.join(prev, "plan.json")    # resume: the same SSD must sit behind each name
+    old = os.path.join(prev, "plan.json")    # resume: an SSD is its serial number, whatever /dev name it has now
     O = json.load(open(old)) if os.path.exists(old) else {}
-    if O:
-        oser = dict((od["path"], od.get("serial")) for od in O.get("devices", []))
-        for dv in devs:     # by path: a degraded plan has fewer devices
-            if oser.get(dv["path"]) and dv["serial"] and oser[dv["path"]] != dv["serial"]:
-                X.append("%s was serial %s in the earlier plan, now %s (device names swapped after a reboot?)" % (dv["path"], oser[dv["path"]], dv["serial"]))
+    move, ssds = follow_ssds(O, devs)
+    for x, y in sorted(move.items()):
+        W.append("%s is now %s (same serial number): the records of the earlier runs follow" % (x, y))
+    moved = lambda x: move.get(x, x)
     names = [d["name"] for d in devs]
     if len(set(names)) != len(names):
         X.append("a device is given twice")
@@ -393,7 +427,23 @@ def plan(a):
     sets, res, setnodes = cpusets(len(devs), a.reserve_cores, a.cpusets, [d["numa"] for d in devs])
     mi = meminfo()
     memtotal = mi.get("MemTotal", 0)
-    reserve = tob(a.mem_reserve)
+    reserve = min(16 * GiB, memtotal // 8) if a.mem_reserve == "auto" else tob(a.mem_reserve)
+    # conditions: --conds (default MAIN), then the extra ones: base_end closes the main comparison, so an extra condition
+    # never delays it and an experiment that finished MAIN goes on with them
+    cl = [x for x in (a.conds or ",".join(MAIN)).split(",") if x]
+    ex = a.extra if a.extra != "auto" else ("none" if a.conds else ",".join(EXTRA))
+    ex = [x for x in ex.split(",") if x and x != "none"]
+    for x in cl + ex + ([] if a.calib_conds == "all" else a.calib_conds.split(",")):
+        if x not in CONDS:
+            die("unknown condition %s (%s)" % (x, " ".join(CONDS)))
+    for x in ex:
+        if x not in EXTRA:
+            die("--extra takes %s (not %s)" % (" ".join(EXTRA), x))
+    ex = list(dict.fromkeys([x for x in cl if x in EXTRA] + ex))
+    cl = list(dict.fromkeys(x for x in cl if x not in EXTRA))
+    if "base_end" in cl and "base" not in cl:
+        W.append("--conds has base_end without base: the drift check has nothing to compare")
+    a.conds = ",".join([x for x in cl if x != "base_end"] + (["base_end"] if "base_end" in cl else []) + ex)
 
     # configs -> batches of len(devs): config i of a batch runs on device i
     cfgs, seen, lst = [], {}, None
@@ -433,7 +483,10 @@ def plan(a):
         if not cc.get("navyHitsReinsertionThreshold") and not cc.get("navyProbabilityReinsertionThreshold"):
             W.append("%s: no reinsertion in the config: norein = base and sr_norein = sr (identical runs)" % nm)
         if kv and int(cc.get("navyBigHashSizePct", 0)) > 0:
-            c["notes"].append("KV: BigHash %s%% -> 0 in sr / sr_norein / prop / prop_nocap (base / norein keep it)" % cc["navyBigHashSizePct"])
+            c["notes"].append("KV: BigHash %s%% -> 0 in base_nobh / sr / sr_norein / prop / prop_nocap (base / norein keep it)" % cc["navyBigHashSizePct"])
+        if int(cc.get("navyQDepth", 0)) > 1 and not cc.get("navyMaxNumReads"):
+            c["notes"].append("navyQDepth %s without navyMaxNumReads: the reader / writer threads fall back to sync IO (a depth of 1 each, "
+                              "BigHash writes without an FDP placement); only the Region flushes use the depth" % cc["navyQDepth"])
         if a.fdp == "on" and not int(cc.get("navyQDepth", 0)):
             c["notes"].append("navyQDepth 0 -> 1 (FDP needs async IO)")
         # traces: where they live
@@ -481,6 +534,8 @@ def plan(a):
         oct_ = int(src["cache_config"].get("navyCleanRegionThreads", 1))
         if oct_ != a.clean_threads:
             c["notes"].append("navyCleanRegionThreads %d -> %d (--clean-threads, every condition)" % (oct_, a.clean_threads))
+        for x in (x for x in EXTRA if x in a.conds.split(",") and why_skip(c, src, x)):
+            c["notes"].append("%s skipped: %s (it would be the same run as base)" % (x, why_skip(c, src, x)))
         rg = ru_divisor(ru_b, max(max(d["lba"] for d in devs), 4096), want)
         if not rg:
             W.append("%s: RU %s has no divisor in [16, 256] MiB: the Region stays %s" % (c["name"], hum(ru_b), hum(want)))
@@ -579,7 +634,7 @@ def plan(a):
         h = hs(js.replace(dev["path"], "@DEV@"))         # the device is a placement, not a setting: a run may move
         pp = os.path.join(prev, d)
         pd = rd(os.path.join(pp, "done"), "")
-        rp = rd(os.path.join(pp, "dev"), "") or odev.get(pp, "")      # where a finished run ran
+        rp = moved(rd(os.path.join(pp, "dev"), "")) or odev.get(pp, "")      # where a finished run ran
         alts = set()
         for x in ([rp] if rp else []) + ([dev["path"]] if pos is not None else []):
             jr = js.replace("@DEV@", x).replace("@DEVNAME@", os.path.basename(os.path.realpath(x)))
@@ -603,24 +658,20 @@ def plan(a):
         if wave not in waves:
             waves.append(wave)
 
-    odev = dict((r["dir"], r["dev"]) for r in O.get("runs", []))
+    odev = dict((r["dir"], moved(r["dev"])) for r in O.get("runs", []))
     calib_conds = [x for x in ([x for x in CONDS if x != "base_end"] if a.calib_conds == "all" else a.calib_conds.split(","))]
-    for x in calib_conds + a.conds.split(","):
-        if x not in CONDS:
-            die("unknown condition %s (%s)" % (x, " ".join(CONDS)))
     for c, src in cfgs:      # main: any nd configs may run at once, each in RAM / devices
-        fx = sum(mem_static(gen(src, c["srcdir"], "prop", devs[0], a, c)["cache_config"]).values())
+        fx = max(sum(mem_static(gen(src, c["srcdir"], x, devs[0], a, c)["cache_config"]).values())
+                 for x in ["prop"] + [x for x in a.conds.split(",") if x == "base_cr16" and not why_skip(c, src, x)])   # (more buffers)
         if fx > budget_line // nd:
             X.append("%s: DRAM cache + buffers + parcel + hash tables = %s > (RAM %s - reserve %s) / %d devices" % (
                 c["name"], hum(fx), hum(memtotal), hum(reserve), nd))
-    cl = a.conds.split(",")                # base_end is always the last wave of a batch
-    a.conds = ",".join([x for x in cl if x != "base_end"] + (["base_end"] if "base_end" in cl else []))
-    if "base_end" in cl and "base" not in cl:
-        W.append("--conds has base_end without base: the drift check has nothing to compare")
     for ci, (c, _) in enumerate(cfgs if a.calib else []):    # calibration only with --phase calib
         cal = tob(a.calib_bytes) if a.calib_bytes != "auto" else min(max(int(1.25 * c["nvm_mb"] * MiB), 64 * GiB), warm)
         c["calib_b"] = cal
         for cond in calib_conds:          # alone on the machine: the memory of one process
+            if why_skip(c, cfgs[ci][1], cond):
+                continue
             add("calib", "cs-%s-%s" % (c["name"], cond), ci, cond, "calib/single/%s/%s" % (c["name"], cond), cal, cal // 2, max(cal // 8, GiB), ci % nd)
     pc = "prop" if "prop" in calib_conds else calib_conds[-1]
     for bi, b in enumerate(batches if a.calib else []):      # all devices at once: the whole system (the heaviest condition)
@@ -636,7 +687,7 @@ def plan(a):
     for c, _ in cfgs:
         for cond in a.conds.split(","):
             pp = os.path.join(prev, "main", c["name"], cond)
-            x = rd(pp + "/dev", "") or odev.get(pp, "")
+            x = moved(rd(pp + "/dev", "")) or odev.get(pp, "")
             if x and os.path.exists(pp + "/done") and c["name"] not in pins:
                 pins[c["name"]] = x
         if c["name"] in pins and pins[c["name"]] not in alive:
@@ -648,17 +699,26 @@ def plan(a):
     for cond in a.conds.split(","):
         for ci in order:
             c = cfgs[ci][0]
+            if why_skip(c, cfgs[ci][1], cond):
+                continue
             add("main", "q", ci, cond, "main/%s/%s" % (c["name"], cond), stop, warm, tob(a.progress_bytes), None, pins.get(c["name"], ""))
 
     for c, src in cfgs:       # DRAM a process needs for sure: the weight of its share while calibrating, the floor of its limit
         c["static"] = sum(mem_static(gen(src, c["srcdir"], "prop", devs[0], a, c)["cache_config"]).values())
-    P = {"out": out, "created": time.strftime("%Y-%m-%d %H:%M:%S"), "args": vars(a), "devices": devs,
+    P = {"out": out, "created": time.strftime("%Y-%m-%d %H:%M:%S"), "args": vars(a), "devices": devs, "ssd": ssds,
          "sets": [cpustr(s) for s in sets], "set_nodes": setnodes, "reserved": cpustr(res), "memtotal": memtotal,
          "mem_reserve": reserve, "configs": [c for c, _ in cfgs], "batches": batches, "pins": pins, "order": [cfgs[ci][0]["name"] for ci in order], "runs": runs, "waves": waves,
          "calib_par_cond": pc, "config_list": lst, "warnings": W, "errors": X}
     if X and not a.dry_run:     # a real run stops: keep plan.json and the run files of the experiment as they are
         json.dump(P, open(os.path.join(out, "plan.failed.json"), "w"), indent=1)
     else:
+        if move and not a.dry_run:      # the dev file of every earlier run (dev_renamed.txt keeps what changed)
+            for f in glob.glob(os.path.join(prev, "**", "dev"), recursive=True):
+                x = rd(f, "")
+                if x in move:
+                    open(f, "w").write(move[x] + "\n")
+            with open(os.path.join(prev, "dev_renamed.txt"), "a") as f:
+                f.write("".join("%s\t%s -> %s\n" % (time.strftime("%F %T"), x, y) for x, y in sorted(move.items())))
         for rd_, cfg, cmd in writes:
             os.makedirs(rd_, exist_ok=True)
             js = json.dumps(cfg, indent=2)       # @DEV@: the runner writes config.json when it knows the device
@@ -717,7 +777,8 @@ def show(P, a, cfgs):
             p("    note: " + n)
     p("== conditions (all: FDP %s, the same buffers / parcels / DRAM / threads)" % a.fdp)
     for x in a.conds.split(","):
-        p(" %-10s %s" % (x, DESC[x]))
+        k = [r["cfg"] for r in P["runs"] if r["phase"] == "main" and r["cond"] == x]
+        p(" %-10s %s%s" % (x, DESC[x], "  [extra: %s]" % (", ".join(k) or "no config needs it") if x in EXTRA else ""))
     pr = gen(cfgs[0][1], P["configs"][0]["srcdir"], "prop", P["devices"][0], a, P["configs"][0])["cache_config"].get("proposed") if any(
         r["cond"] == "prop" for r in P["runs"]) else None
     if pr:
@@ -1073,8 +1134,8 @@ def summary(a):
     P = json.load(open(os.path.join(a.out, "plan.json")))
     cols = ["phase", "company", "type", "config", "cond", "device", "state", "elapsed_h", "user_TiB", "dev_TiB", "Mops", "kops_s_warm", "hit_pct_warm",
             "nvm_hit_pct_warm", "byte_miss_pct_warm", "hit_pct_cum", "app_waf", "dev_waf_cum", "dev_waf_warm",
-            "rss_peak_GiB", "cpu_cores_avg", "threads_max", "reinsertions", "sr_reclaims"]
-    rows = []
+            "rss_peak_GiB", "cpu_cores_avg", "threads_max", "reinsertions", "sr_reclaims", "reinsert_fail", "dev_B_per_op_warm", "app_waf_user_warm"]
+    rows, wr = [], []
     for r in P["runs"]:
         if r["phase"] not in a.phase.split(","):
             continue
@@ -1104,6 +1165,11 @@ def summary(a):
         f2 = lambda x: "" if x is None else "%.2f" % x
         f3 = lambda x: "" if x is None else "%.3f" % x
         cf = next((c for c in P["configs"] if c["name"] == r["cfg"]), {})
+        if r["phase"] == "main" and state.startswith("done") and Wb[0]:
+            dv = lambda k: (g(k) - float(Wb[0].get(k, 0) or 0)) / GiB
+            dc = lambda k: None if val(F[1], k) is None else (val(F[1], k) - (val(Wb[1], k) or 0)) / GiB
+            wr.append([r["cfg"], r["cond"], (g("ops") - float(Wb[0].get("ops", 0) or 0)), dv("nvmUserB"),
+                       dc("navy_bc_reinsertion_bytes"), dc("navy_bc_reinsert_dropped_bytes"), dv("nvmDeviceB")])
         rows.append([r["phase"], cf.get("company") or "-", cf.get("type") or "-", r["cfg"], r["cond"], os.path.basename(rd(d + "/dev", "") or r["dev"]), state, "%.2f" % (g("elapsed") / 3600),
                      "%.3f" % (g("nvmUserB") / TiB), "%.3f" % (g("nvmDeviceB") / TiB), "%.1f" % g("ops"),
                      "%.1f" % (ow / dtw / 1e3) if ow and dtw > 0 else "",
@@ -1112,7 +1178,11 @@ def summary(a):
                      f3((nand - wnand) / (phys - wphys) if nand and wnand is not None and phys and wphys is not None and phys > wphys else None),
                      "%.1f" % (max(int(x["hwm_kb"] or 0) for x in m) / 1048576.0) if m else "", "%.1f" % cpu,
                      str(max(int(x["threads"] or 0) for x in m)) if m else "",
-                     "%d" % (val(F[1], "navy_bc_reinsertions") or 0), "%d" % (val(F[1], "navy_bc_sr_reclaims") or 0)])
+                     "%d" % (val(F[1], "navy_bc_reinsertions") or 0), "%d" % (val(F[1], "navy_bc_sr_reclaims") or 0),
+                     "%d" % (val(F[1], "navy_bc_reinsertion_errors") or 0),
+                     "%.0f" % ((g("nvmDeviceB") - float(Wb[0].get("nvmDeviceB", 0) or 0)) / ow) if ow and Wb[0] else "",
+                     f3((g("nvmDeviceB") - float(Wb[0].get("nvmDeviceB", 0) or 0)) / (g("nvmUserB") - float(Wb[0].get("nvmUserB", 0) or 0)))
+                     if Wb[0] and g("nvmUserB") > float(Wb[0].get("nvmUserB", 0) or 0) else ""])
     with open(os.path.join(a.out, "summary.tsv"), "w") as f:
         f.write("\t".join(cols) + "\n")
         for x in rows:
@@ -1120,6 +1190,22 @@ def summary(a):
     w = [max(len(str(x[i])) for x in rows + [cols]) for i in range(len(cols))]
     for x in [cols] + rows:
         print("  ".join(str(v).ljust(w[i]) for i, v in enumerate(x)))
+    # writes.tsv: where the bytes above base's come from, over the same user bytes (all since the warmup)
+    if wr:
+        bw = dict((x[0], x) for x in wr if x[1] == "base")
+        print("== writes since the warmup (GiB). dropped = kept by the reinsertion policy, evicted because no Region / SR was free")
+        print("   explained = base's dropped bytes / (reinserted - base's reinserted): the share of the extra rewrites that base also decided to write")
+        hd = ["config", "cond", "Mops", "user_GiB", "reinserted_GiB", "dropped_GiB", "dev_GiB", "dev_minus_base_GiB", "reins_minus_base_GiB", "explained_pct"]
+        with open(os.path.join(a.out, "writes.tsv"), "w") as f:
+            f.write("\t".join(hd) + "\n")
+            print("   " + "  ".join(hd))
+            for x in wr:
+                b = bw.get(x[0]) if x[1] != "base" else None
+                gap = x[4] - b[4] if b and None not in (x[4], b[4]) else None
+                y = x[2:] + [x[6] - b[6] if b else None, gap, 100 * b[5] / gap if gap and gap > 0 and b[5] is not None else None]
+                y = x[:2] + ["" if v is None else "%.2f" % v for v in y]
+                f.write("\t".join(y) + "\n")
+                print("   " + "  ".join(v.rjust(len(h)) for v, h in zip(y, hd)))
     # drift: base again after the other conditions, same config / SSD / partners -> what the order alone changed
     ix = {c: i for i, c in enumerate(cols)}
     num = lambda x, k: float(x[ix[k]]) if x[ix[k]] != "" else None
@@ -1169,7 +1255,8 @@ def main():
     p.add_argument("-L", "--cachelib", required=True)
     p.add_argument("--dry-run", action="store_true")
     p.add_argument("--fdp", choices=["on", "off", "sim"], default="on")
-    p.add_argument("--conds", default=",".join(DEF_CONDS))
+    p.add_argument("--conds", default="")
+    p.add_argument("--extra", default="auto")
     p.add_argument("--calib-conds", default="base,prop")
     p.add_argument("--calib-bytes", default="auto")
     p.add_argument("--warmup", default="1TiB")
@@ -1196,7 +1283,7 @@ def main():
     p.add_argument("--reinsert-placement", default="ii_per_hint")
     p.add_argument("--reserve-cores", type=int, default=1)
     p.add_argument("--cpusets", default="")
-    p.add_argument("--mem-reserve", default="16GiB")
+    p.add_argument("--mem-reserve", default="auto")
     p = sp.add_parser("mon")
     p.add_argument("--interval", type=float, default=10)
     p.add_argument("--log-cap", type=int, default=30 * GiB)

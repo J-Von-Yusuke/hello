@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 . "$(cd "$(dirname "$0")" && pwd)/fdp_lib.sh" || { echo "fdp_lib.sh missing: copy the whole deploy/ directory" >&2; exit 1; }
-# eval6.sh - the evaluation: 6 conditions per CacheLib config, one config per device,
+# eval6.sh - the evaluation: several conditions per CacheLib config, one config per device,
 # the devices in parallel, each run pinned to its own CPU set and memory limit.
 #
 #   sudo ./eval6.sh -n -c kv.json -c cdn.json -c blk.json          # DRY RUN: plan + checks only
@@ -27,13 +27,20 @@
 #
 # conditions (all with FDP on, the same buffers / parcels / DRAM / threads; NVM eviction is Region-unit LRU
 # in every condition but orig: the config's FIFO / segmented FIFO is replaced, so only the unit differs):
+#  main (6 + the drift check; the default):
 #   base        the config, LRU                          norein      base, reinsertion off
 #   sr          base + SR-unit eviction (SR = RU)        sr_norein   sr, reinsertion off
 #   prop        base + proposed method, Region LRU       prop_nocap  prop without capacity allocation
-#   base_end    base again, always the last wave: base_end - base = the order (SSD wear / temperature /
+#   base_end    base again, after the others: base_end - base = the order (SSD wear / temperature /
 #               state) + run-to-run noise; summary prints it next to the condition effects
-#   orig        the config as it is (its own eviction algorithm); only when --conds names it,
-#               e.g. --conds base,norein,sr,sr_norein,prop,prop_nocap,orig,base_end
+#  extra (--extra; after all of main, each only for the configs where it differs from base):
+#   orig        the config's own FIFO / segmented FIFO      configs with navySegmentedFifoSegmentRatio
+#               orig -> base = LRU instead of FIFO
+#   base_cr16   base with 16 clean Regions, 32 buffers      configs with reinsertion
+#               base drops an object it should reinsert when no Region is free (navy_bc_reinsertion_errors); the SR
+#               mode waits instead. base -> base_cr16 = that, base_cr16 -> sr / prop = the rest
+#   base_nobh   base without BigHash                        KV configs with BigHash
+#               base -> base_nobh = dropping BigHash, base_nobh -> sr / prop = the method (no BigHash either)
 #
 # options of this script                       (defaults)
 #   -c FILE            a cachebench config (repeat; 3 devices -> batches of 3)
@@ -44,6 +51,8 @@
 #                      an entry runs when it, its company and its type are on (1); its configs
 #                      come first, then -c; a COMPANY / TYPE missing from COMPANIES / TYPES is a typo (FAIL)
 #   -d "DEV DEV DEV"   devices                    (/dev/nvme0n1 /dev/nvme1n1 /dev/nvme2n1)
+#                      /dev/disk/by-id/nvme-MODEL_SERIAL works (stable over reboots). On resume an SSD is known
+#                      by its serial number: if a reboot renamed it, the records (dev files) are rewritten
 #   -L DIR             CacheLib checkout          ($HOME/cachelib-ru)
 #   -o DIR             output (use the same DIR to resume)   (./eval6-DATE)
 #   --phase LIST       basic,calib,main or all    (all = basic,main)
@@ -71,11 +80,13 @@
 #   --min-devices N    stop when fewer devices are left (1)
 # options passed to the planner (eval6.py plan)
 #   --warmup 1TiB --stop 15TiB --progress-bytes 50GiB --progress-ops 1000000 --progress-sec 600
-#   --max-hours H (0 = none)  --conds LIST (the 6 + base_end; orig on request)  --calib-conds LIST|all (base,prop)
+#   --max-hours H (0 = none)  --conds LIST (the main ones)  --calib-conds LIST|all (base,prop)
+#   --extra auto|none|LIST (auto: orig,base_cr16,base_nobh where they apply; none when --conds is given. A LIST is
+#                     filtered in the same way)
 #   --calib-bytes SIZE|auto (auto = 1.25 x NVM: 300GiB for 240GiB; at least 64GiB, at most warmup)  --fdp on|off|sim (on)
 #   --bufs N (16; 0 = the config's, else 30)  --parcel-mb N (config's; lowered when the batch does not fit)
 #   --kv auto|yes|no (auto: generator replay/binary-replay = KV; yes / no: force; for a KV config BigHash is off
-#                     in sr, sr_norein, prop and prop_nocap; base and norein keep the config's)
+#                     in base_nobh, sr, sr_norein, prop and prop_nocap; base and norein keep the config's)
 #   --sr-mb N (1024; the RU size replaces it with --fdp on)  --clean-sr N (4)
 #   --ru-mb N (RU size for the Region / clean-region sizing; default: nvme fdp configs, else --sr-mb)
 #   --order size|list (size: the configs with the most trace bytes first; list: as given)
@@ -88,7 +99,7 @@
 #                     reinsertion placement: new inserts never wait for them, and the capacity allocation counts that
 #                     placement as class c's; ii: one shared reinsertion placement (classes mixed, outside the
 #                     capacity allocation); pi: into the same class, new inserts wait for the rewrites)
-#   --reserve-cores N (1)  --cpusets "A;B;C"  --mem-reserve SIZE (16GiB)
+#   --reserve-cores N (1)  --cpusets "A;B;C"  --mem-reserve SIZE (auto: RAM / 8, at most 16GiB)
 set -uo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"; PY=python3
 export PYTHONDONTWRITEBYTECODE=1          # no root-owned __pycache__ next to the scripts
@@ -124,7 +135,7 @@ while [ $# -gt 0 ]; do
     --mem-margin) need "$@"; MARGIN="$2"; shift ;;
     --min-devices) need "$@"; MINDEV="$2"; shift ;;
     --fdp) need "$@"; FDP="$2"; PYA+=(--fdp "$2"); shift ;;
-    --warmup|--stop|--progress-bytes|--progress-ops|--progress-sec|--max-hours|--conds|--calib-conds|--calib-bytes|\
+    --warmup|--stop|--progress-bytes|--progress-ops|--progress-sec|--max-hours|--conds|--extra|--calib-conds|--calib-bytes|\
     --order|--bufs|--parcel-mb|--kv|--sr-mb|--clean-sr|--ru-mb|--clean-regions|--clean-threads|--byte-axis|--otsu|--cap-policy|--cap-params|--reinsert|--reinsert-placement|\
     --reserve-cores|--cpusets|--mem-reserve) need "$@"; PYA+=("$1" "$2"); shift ;;
     -h|--help) awk 'NR>2 && /^#/{print; next} NR>2{exit}' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
@@ -187,6 +198,8 @@ if [ "$DRY" = 1 ] && [ -f "$REAL/plan.json" ]; then
   echo "note: $REAL holds an experiment: this dry run writes to $OUT and leaves the rest of $REAL as it is"
 fi
 read -r -a DEVA <<< "$DEVS"
+for i in "${!DEVA[@]}"; do   # /dev/disk/by-id/... -> /dev/nvmeXnY (CacheLib's FDP takes no other form)
+  [ -L "${DEVA[$i]}" ] && DEVA[$i]=$(readlink -f "${DEVA[$i]}"); done
 
 # ---------------------------------------------------------------- degraded devices
 REPLAN=0; FAILED=(); declare -A PIN=()   # PIN[config] = the device its conditions run on (main)
@@ -320,6 +333,7 @@ check_run() { # check_run DIR COND RC -> one line
   else [ "$rc" = 0 ] || { r=FAIL; s="$s rc=$rc"; }; fi
   [ -f "$d/killed" ] && { r=FAIL; s="$s killed($(cat "$d/killed"))"; }
   oom=$(tail -1 "$d/mon.csv" 2>/dev/null | cut -d, -f8); [ "${oom:-0}" -gt 0 ] 2>/dev/null && { r=FAIL; s="$s OOM-killed"; }
+  [ "$rc" = 137 ] && [ ! -f "$d/killed" ] && [ "${oom:-0}" = 0 ] && s="$s (SIGKILL: out of memory? see dmesg; --mem-max / --mem-reserve, or fewer devices)"
   grep -aq '\[byte:WARMUP\]' "$d/bytes.log" 2>/dev/null && s="$s warmup" || { [ "$r" = PASS ] && r=WARN; s="$s no-WARMUP"; }
   grep -aq '\[byte:STOP\]' "$d/bytes.log" 2>/dev/null && s="$s stop" || s="$s trace-ended-before-stop"
   wb=$(grep -a -m1 '\[byte:WARMUP\]' "$d/bytes.log" 2>/dev/null | grep -o 'byte=[0-9]*'); sb=$(grep -a -m1 '\[byte:STOP\]' "$d/bytes.log" 2>/dev/null | grep -o 'byte=[0-9]*')

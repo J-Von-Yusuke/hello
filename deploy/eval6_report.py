@@ -16,11 +16,14 @@ import argparse, csv, glob, gzip, html, json, math, os, re, sys
 TiB = 1 << 40
 SLOTS = ["#257de0", "#f47230", "#00b894", "#f2a600", "#ee7fac", "#008a17", "#6a4ce2", "#ec4647"]
 SLOTS_DK = ["#338ced", "#e76624", "#00a888", "#d28e05", "#e24d8b", "#0aac23", "#9887ef", "#eb6263"]
-COND_ORDER = ["base", "norein", "sr", "sr_norein", "prop", "prop_nocap", "orig", "base_end"]
+EXTRA = ["orig", "base_cr16", "base_nobh"]        # the extra conditions of eval6.py: charts of their own, next to base and prop
+COND_ORDER = ["base", "norein", "sr", "sr_norein", "prop", "prop_nocap", "base_end"] + EXTRA
+SLOT = dict(dict((c, i) for i, c in enumerate(COND_ORDER)), base_cr16=1, base_nobh=2)   # (norein / sr are never in the same chart)
 RETRY = ["navy_bc_sr_no_free", "navy_bc_sr_no_buffer", "navy_bc_insert_wait_rewrite"]
 SHORT = lambda k: k.replace("navy_bc_", "")       # the column names of final.csv
 RETRY_COL = ["#6a4ce2", "#f2a600", "#ec4647"]       # validated as an adjacent set (light)
-COUNTERS = RETRY + ["navy_bc_alloc_retries", "navy_bc_reinsertions", "navy_bc_reinsert_deferred_drop",
+COUNTERS = RETRY + ["navy_bc_alloc_retries", "navy_bc_reinsertions", "navy_bc_reinsertion_bytes", "navy_bc_reinsertion_errors", "navy_bc_reinsert_dropped_bytes",
+                    "navy_bc_reinsert_deferred_drop",
                     "navy_bc_sr_reclaims", "navy_bc_sr_adoptions", "navy_bc_inserts", "navy_bc_lookups"]
 HDR = re.compile(r"^\S+ \[(\w+):(\w+)\] (.*)")
 NUM = re.compile(r":\s*(-?[0-9][0-9,]*\.?[0-9]*)")
@@ -53,6 +56,18 @@ def blocks(path):
                 lab = lab.strip()
                 cur[lab if lab.startswith("navy_") else sect + "|" + lab] = float(n.group(1).replace(",", ""))
     return out
+
+
+def byte_miss(path):
+    """byteMiss % since the warmup, of the last block"""
+    x, on = None, False
+    with opener(path) as f:
+        for line in f:
+            if line.startswith("=="):
+                on = "Request Stats Since Warmup" in line
+            elif on and "byteMiss" in line:
+                x = float(re.search(r"byteMiss ([0-9.]+)%", line).group(1))
+    return x
 
 
 def pick(v, label, sect_has):
@@ -138,6 +153,11 @@ def collect(a):
                 dt = h["elapsed"] - W[1]["elapsed"]
                 f["kops_s_warm"] = (h["ops"] - W[1]["ops"]) * 1e3 / dt if dt > 0 and "ops" in h else None
                 wp, wn = g(W[2], "NVM bytes written (physical)"), g(W[2], "NVM bytes written (nand)")
+                ops = (h.get("ops", 0) - W[1].get("ops", 0)) * 1e6
+                f["dev_B_per_op_warm"] = (h.get("nvmDeviceB", 0) - W[1].get("nvmDeviceB", 0)) / ops if ops > 0 else None
+                f["byte_miss_pct_warm"] = byte_miss(lg)
+                usr = h.get("nvmUserB", 0) - W[1].get("nvmUserB", 0)
+                f["app_waf_user_warm"] = (h.get("nvmDeviceB", 0) - W[1].get("nvmDeviceB", 0)) / usr if usr > 0 else None
                 f["dev_waf_warm"] = (nand - wn) / (phys - wp) if None not in (nand, wn, phys, wp) and phys > wp and nand else None
             for k in keys[:len(COUNTERS)] + (sorted(x for x in v if rx.search(x)) if rx else []):
                 f[k.replace("navy_bc_", "")] = v.get(k)
@@ -189,7 +209,7 @@ def human(x):
 
 
 def color(conds, c):
-    i = conds.index(c)
+    i = SLOT[c] if all(x in SLOT for x in conds) else conds.index(c)
     return "var(--s%d)" % i if i < len(SLOTS) else "var(--muted)"
 
 
@@ -279,8 +299,10 @@ def lines(title, unit, xl, series, conds):
 # ------------------------------------------------------------------ plot
 BAR_METRICS = [("elapsed_h", "実行時間", "h"), ("elapsed_h_vs_base_pct", "実行時間の base 比", "%"),
                ("kops_s_warm", "スループット(warmup 後)", "kops/s"), ("hit_pct_warm", "ヒット率(warmup 後)", "%"),
-               ("nvm_hit_pct_warm", "NVM ヒット率(warmup 後)", "%"), ("dev_waf_warm", "デバイス WAF(warmup 後)", ""),
-               ("app_waf", "アプリ WAF", ""), ("reinsertions", "再挿入", "回"), ("reinsert_deferred_drop", "再挿入の破棄", "回")]
+               ("nvm_hit_pct_warm", "NVM ヒット率(warmup 後)", "%"), ("byte_miss_pct_warm", "バイトミス率(warmup 後)", "%"),
+               ("dev_B_per_op_warm", "1 要求あたりのデバイス書込(warmup 後)", "B"), ("dev_waf_warm", "デバイス WAF(warmup 後)", ""),
+               ("app_waf_user_warm", "アプリ WAF(デバイス書込 / ユーザー挿入、warmup 後)", ""), ("reinsertions", "再挿入", "回"),
+               ("reinsertion_bytes", "再挿入の書込", "B"), ("reinsert_dropped_bytes", "残すと判定したのに空きがなく捨てた量", "B"), ("reinsert_deferred_drop", "再挿入の破棄", "回")]
 SERIES_METRICS = [("kops_s", "スループット", "kops/s"), ("hit_pct", "ヒット率(区間)", "%"), ("dev_waf", "デバイス WAF(区間)", ""),
                   ("sr_no_free_per_s", "sr_no_free", "回/s"), ("sr_no_buffer_per_s", "sr_no_buffer", "回/s"),
                   ("insert_wait_rewrite_per_s", "insert_wait_rewrite", "回/s"), ("reinsertions_per_s", "再挿入", "回/s")]
@@ -296,20 +318,25 @@ def plot(a):
     fx = dict(((r["config"], r["cond"]), r) for r in F)
     v = lambda c, d, k: num(fx.get((c, d), {}).get(k))
     xk, xl = {"time": ("t_h", "時間 h"), "user": ("user_TiB", "ユーザー書込(logical) TiB"), "bytes": ("dev_TiB", "デバイス書込 TiB")}[a.x]
-    legend = "".join('<span class="lg"><i style="background:%s"></i>%s</span>' % (color(conds, d), d) for d in conds)
-    out = ['<section><h2>終了時点の比較</h2><div class="legend">%s</div>' % legend]
-    for k, t, u in BAR_METRICS:
-        out.append(bars(t, u, cfgs, conds, lambda c, d, k=k: v(c, d, k)))
-    out.append(stacked(cfgs, conds, lambda c, d, k: v(c, d, SHORT(k))) + "</section>")
-    for c in cfgs:
-        out.append('<section><h2>時間変化: %s</h2><div class="legend">%s</div><div class="grid">' % (html.escape(c), legend))
-        for m, t, u in SERIES_METRICS:
-            ser = {}
-            for r in S:
-                if r["config"] == c and r["metric"] == m:
-                    ser.setdefault(r["cond"], []).append((float(r[xk]), float(r["value"])))
-            out.append(lines(t, u, xl, ser, conds))
-        out.append("</div></section>")
+    ext = [x for x in conds if x in EXTRA]
+    groups = [("", [x for x in conds if x not in EXTRA])] + ([("追加条件: ", [x for x in conds if x in ("base", "prop") or x in EXTRA])] if ext else [])
+    out = []
+    for name, cs in (g for g in groups if g[1]):
+        cf = [c for c in cfgs if any((c, d) in fx for d in (ext if name else cs))]
+        legend = "".join('<span class="lg"><i style="background:%s"></i>%s</span>' % (color(cs, d), d) for d in cs)
+        out.append('<section><h2>%s終了時点の比較</h2><div class="legend">%s</div>' % (name, legend))
+        for k, t, u in BAR_METRICS:
+            out.append(bars(t, u, cf, cs, lambda c, d, k=k: v(c, d, k)))
+        out.append(stacked(cf, cs, lambda c, d, k: v(c, d, SHORT(k))) + "</section>")
+        for c in cf:
+            out.append('<section><h2>%s時間変化: %s</h2><div class="legend">%s</div><div class="grid">' % (name, html.escape(c), legend))
+            for m, t, u in SERIES_METRICS:
+                ser = {}
+                for r in S:
+                    if r["config"] == c and r["metric"] == m:
+                        ser.setdefault(r["cond"], []).append((float(r[xk]), float(r["value"])))
+                out.append(lines(t, u, xl, dict((d, p) for d, p in ser.items() if d in cs), cs))
+            out.append("</div></section>")
     cols = [k for k in F[0].keys() if k not in ("company", "type")]
     tb = "<tr>%s</tr>" % "".join("<th>%s</th>" % html.escape(k) for k in cols)
     tb += "".join("<tr>%s</tr>" % "".join("<td>%s</td>" % (human(num(r[k])) if re.fullmatch(r"-?[0-9.e+-]+", r[k] or "x") and k not in ("config", "cond") else html.escape(r[k])) for k in cols) for r in F)

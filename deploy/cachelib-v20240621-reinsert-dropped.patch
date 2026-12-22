@@ -1,0 +1,40 @@
+diff --git a/cachelib/navy/block_cache/BlockCache.cpp b/cachelib/navy/block_cache/BlockCache.cpp
+--- a/cachelib/navy/block_cache/BlockCache.cpp
++++ b/cachelib/navy/block_cache/BlockCache.cpp
+@@ -1100,6 +1100,7 @@
+     // no free SR for this PID or no in-mem buffer (see navy_bc_sr_* counters)
+     reinsertionErrorCount_.inc();
+     reinsertRetryCount_.inc();
++    reinsertDroppedBytes_.add(entrySize);
+     return evict();
+   }
+   noteWrite(addr);
+@@ -1170,6 +1171,7 @@
+       } else {
+         deferDropCount_.inc();
+         reinsertionErrorCount_.inc();
++        reinsertDroppedBytes_.add(size);
+         if (destructorCb_) {
+           destructorCb_(hk, d.value.view(), DestructorEvent::Recycled);
+         }
+@@ -1359,6 +1361,7 @@
+           deferSupersededCount_.get());
+   visitor("navy_bc_insert_wait_rewrite", insertWaitRewriteCount_.get());
+   visitor("navy_bc_reinsert_alloc_error", reinsertAllocErrorCount_.get());
++  visitor("navy_bc_reinsert_dropped_bytes", reinsertDroppedBytes_.get());
+   for (uint16_t p = 0; p < std::min<uint16_t>(numPriorities_, 16); p++) {
+     visitor(folly::sformat("navy_bc_placement_{}_bytes", p),
+             placementBytes_[p].get());
+diff --git a/cachelib/navy/block_cache/BlockCache.h b/cachelib/navy/block_cache/BlockCache.h
+--- a/cachelib/navy/block_cache/BlockCache.h
++++ b/cachelib/navy/block_cache/BlockCache.h
+@@ -525,6 +525,9 @@
+   mutable std::array<AtomicCounter, 16> placementBytes_;
+   mutable AtomicCounter reinsertRetryCount_;
+   mutable AtomicCounter reinsertAllocErrorCount_;
++  // bytes (as reinsertionBytes_) the reinsertion policy kept but that were
++  // evicted because no Region / SR had room for the rewrite
++  mutable AtomicCounter reinsertDroppedBytes_;
+   mutable AtomicCounter headerMissCount_;
+   mutable AtomicCounter repAdmitCount_;
+   mutable AtomicCounter repEvictCount_;
