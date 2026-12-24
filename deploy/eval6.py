@@ -13,7 +13,7 @@ import argparse, copy, hashlib, json, os, re, shlex, shutil, signal, stat, subpr
 
 MiB, GiB, TiB = 1 << 20, 1 << 30, 1 << 40
 MAIN = ["base", "norein", "sr", "sr_norein", "prop", "prop_nocap", "base_end"]   # the evaluation: 6 conditions + the drift check
-EXTRA = ["orig", "base_cr16", "base_nobh"]       # one question each, after MAIN, only for the configs it applies to (why_skip)
+EXTRA = ["orig", "base_cr16", "base_nobh"]       # one question each, only for the configs it applies to (why_skip)
 CONDS = MAIN + EXTRA
 CR_EXTRA = 16                                    # base_cr16: navyCleanRegions
 DESC = {
@@ -433,8 +433,7 @@ def plan(a):
     mi = meminfo()
     memtotal = mi.get("MemTotal", 0)
     reserve = min(16 * GiB, memtotal // 8) if a.mem_reserve == "auto" else tob(a.mem_reserve)
-    # conditions: --conds (default MAIN), then the extra ones: base_end closes the main comparison, so an extra condition
-    # never delays it and an experiment that finished MAIN goes on with them
+    # order: every condition that sends no RU Update (extra ones included), then the SR conditions, base_end last (drift)
     cl = [x for x in (a.conds or ",".join(MAIN)).split(",") if x]
     ex = a.extra if a.extra != "auto" else ("none" if a.conds else ",".join(EXTRA))
     ex = [x for x in ex.split(",") if x and x != "none"]
@@ -452,13 +451,16 @@ def plan(a):
     if a.fdp == "on" and a.ruh_update == "no":
         sr = [x for x in cl if x in SRC]
         if sr and a.conds:
-            X.append("--conds has %s: they send RU Updates to the device; add --ruh-update yes if it can take them" % ",".join(sr))
+            X.append("--conds has %s: they send RU Updates to the device, and --ruh-update is no" % ",".join(sr))
         elif sr:
-            W.append("%s are left out: they send RU Updates to the device (--ruh-update yes runs them)" % ", ".join(sr))
+            W.append("%s are left out: they send RU Updates to the device (--ruh-update no)" % ", ".join(sr))
             cl = [x for x in cl if x not in SRC]
         if a.calib:
             a.calib_conds = ",".join([x for x in (CONDS if a.calib_conds == "all" else a.calib_conds.split(",")) if x not in SRC + ("base_end",)] or ["base"])
-    a.conds = ",".join([x for x in cl if x != "base_end"] + (["base_end"] if "base_end" in cl else []) + ex)
+    sr = [x for x in cl if x in SRC]
+    a.conds = ",".join([x for x in cl if x not in SRC + ("base_end",)] + ex + sr + (["base_end"] if "base_end" in cl else []))
+    if a.fdp == "on" and a.calib and any(x in SRC for x in a.calib_conds.split(",")):
+        W.append("calib runs SR conditions (RU Updates) before the main runs; --calib-conds base avoids it")
     has_sr = any(x in SRC for x in a.conds.split(",") + (a.calib_conds.split(",") if a.calib else []))
 
     # configs -> batches of len(devs): config i of a batch runs on device i
@@ -1273,7 +1275,7 @@ def main():
     p.add_argument("--dry-run", action="store_true")
     p.add_argument("--fdp", choices=["on", "off", "sim"], default="on")
     p.add_argument("--conds", default="")
-    p.add_argument("--ruh-update", choices=["yes", "no"], default="no")
+    p.add_argument("--ruh-update", choices=["yes", "no"], default="yes")
     p.add_argument("--extra", default="auto")
     p.add_argument("--calib-conds", default="base,prop")
     p.add_argument("--calib-bytes", default="auto")

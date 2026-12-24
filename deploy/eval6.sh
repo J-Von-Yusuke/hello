@@ -34,7 +34,7 @@
 #   prop        base + proposed method, Region LRU       prop_nocap  prop without capacity allocation
 #   base_end    base again, after the others: base_end - base = the order (SSD wear / temperature /
 #               state) + run-to-run noise; summary prints it next to the condition effects
-#  extra (--extra; after all of main, each only for the configs where it differs from base):
+#  extra (--extra; before the SR conditions, each only for the configs where it differs from base):
 #   orig        the config's own FIFO / segmented FIFO      configs with navySegmentedFifoSegmentRatio
 #               orig -> base = LRU instead of FIFO
 #   base_cr16   base with 16 clean Regions, 32 buffers      configs with reinsertion
@@ -85,8 +85,9 @@
 # options passed to the planner (eval6.py plan)
 #   --warmup 1TiB --stop 15TiB --progress-bytes 50GiB --progress-ops 1000000 --progress-sec 600
 #   --max-hours H (0 = none)  --conds LIST (the main ones)  --calib-conds LIST|all (base,prop)
-#   --ruh-update no|yes (no: no RU Update is ever sent to the devices; sr, sr_norein, prop and prop_nocap need them
-#                     and are left out. yes: run them too)
+#   --ruh-update yes|no (yes: the conditions that need RU Updates (sr, sr_norein, prop, prop_nocap) run after all the
+#                     others; with --fdp on an SSD starts them only when its other runs are done.
+#                     no: they are left out, no RU Update is ever sent)
 #   --extra auto|none|LIST (auto: orig,base_cr16,base_nobh where they apply; none when --conds is given. A LIST is
 #                     filtered in the same way)
 #   --calib-bytes SIZE|auto (auto = 1.25 x NVM: 300GiB for 240GiB; at least 64GiB, at most warmup)  --fdp on|off|sim (on)
@@ -341,6 +342,7 @@ done < "$OUT/runs.tsv"
 if [ "$DRY" = 0 ] && [ "$YES" = 0 ] && { has basic || has calib || has main; }; then
   echo; echo "All data on these devices will be destroyed:"
   for d in "${DEVA[@]}"; do echo "   $d  $(cat /sys/class/block/$(basename "$(readlink -f "$d")")/device/serial 2>/dev/null)"; done
+  [ "$FDP" = on ] && cut -f7 "$OUT/runs.tsv" | grep -qx 'sr\|sr_norein\|prop\|prop_nocap' && echo "The SR conditions send RU Updates to these devices, after the other conditions (--ruh-update no: never)."
   read -r -p "Type yes to continue: " ans; [ "$ans" = yes ] || die aborted
 fi
 
@@ -472,8 +474,9 @@ cold_traces() { # cold_traces CONFIG: drop the page cache of its trace files (th
   $PY -c 'import json,sys; P=json.load(open(sys.argv[1])); print("\n".join(t["path"] for c in P["configs"] if c["name"] == sys.argv[2] for t in c["traces"] if t["size"] > 0))' \
       "$PJF" "$1" | while read -r t; do dd if="$t" iflag=nocache count=0 status=none 2>/dev/null; done
 }
+is_sr() { case "$1" in sr|sr_norein|prop|prop_nocap) true ;; *) false ;; esac; }
 run_queue() {
-  local -a Q=() SETA=(); local -A BUSY=() RPID=() RBG=() DSET=() DDONE=()
+  local -a Q=() SETA=(); local -A HOLD=() BUSY=() RPID=() RBG=() DSET=() DDONE=()
   local l ph wv d dev cpus cfg cond h i j x rc mem nm
   mapfile -t Q < <(awk -F'\t' '$1=="main"' "$OUT/runs.tsv")
   for l in "${Q[@]}"; do IFS=$'\t' read -r ph wv d dev cpus cfg cond h <<< "$l"; [ "$dev" = - ] || PIN[$cfg]=$dev; done
@@ -488,11 +491,16 @@ run_queue() {
       [ -f "$REAL/${d#$OUT/}/done" ] || [ -n "${DDONE[$j]:-}" ] && continue
       case " ${FAILED[*]} ${BUSY[*]} " in *" $d "*) continue ;; esac
       [ -z "${PIN[$cfg]:-}" ] || [ "${PIN[$cfg]}" = "$1" ] || continue
+      # RU Updates may hurt an SSD: not before every run without them is done on it (a failed one holds them back)
+      [ "$FDP" = on ] && is_sr "$cond" && [ -n "${HOLD[$1]:-}" ] && continue
       echo "$j"; return
     done
   }
   while :; do
     [ ${#DEVA[@]} -ge "$MINDEV" ] || die "only ${#DEVA[@]} device(s) left (--min-devices $MINDEV): see degraded.txt; fix them and run the same command again to resume"
+    HOLD=()
+    for x in "${FAILED[@]}"; do cond=${x##*/}; cfg=$(basename "$(dirname "$x")")
+      is_sr "$cond" || [ "$cond" = base_end ] || HOLD[${PIN[$cfg]:--}]+=" $cfg/$cond"; done
     for dev in "${DEVA[@]}"; do
       [ -z "${BUSY[$dev]:-}" ] || continue
       j=$(pick "$dev"); [ -n "$j" ] || continue
@@ -540,6 +548,7 @@ run_queue() {
       RUNNING=("${BUSY[@]}"); PIDS=("${RPID[@]}"); read -r -a BG <<< "${RBG[*]}"
     done
   done
+  for x in "${!HOLD[@]}"; do [ "$FDP" = on ] && echo "== $x: the SR conditions (RU Updates) were held back because these failed:${HOLD[$x]}  (fix and run the same command again, or leave them out with --conds / --extra)"; done
   [ ${#FAILED[@]} -eq 0 ] || echo "== failed in this session (the next start runs them again): ${FAILED[*]#$OUT/}"
 }
 

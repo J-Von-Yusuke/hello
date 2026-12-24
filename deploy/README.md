@@ -314,7 +314,7 @@ sudo ./eval6.sh -n -C configs.list -o ./ev1    # 一覧の on/off 表と、実�
 | `prop_nocap` | `prop` から容量配分を外す(BMR 保護なし) |
 | `base_end` | `base` をもう一度、その config の最後に。`base_end` − `base` は「順番だけ」で変わった量(SSD の摩耗・温度・状態など)。`summary` が各条件の効果と並べて `drift.tsv` に出し、効果の 25% を超えると LARGE と表示します(その大きさの条件差は、順番と実行ごとのばらつきから区別できない、の意味。1 回の再測定では順番とばらつきは分けられません)。要らなければ `--conds` から外します |
 
-**追加条件(`--extra`)**:上の 6 条件と `base_end` が主です。追加条件は主の列がすべて終わったあとに、`base` と違いが出る config だけで走ります(違いが出ない config では飛ばし、計画の `note:` に理由が出ます)。主の結果を先に得られ、主が済んだ出力先に同じコマンドを流せば追加分だけが走ります。
+**追加条件(`--extra`)**:上の 6 条件と `base_end` が主です。追加条件は `norein` のあと、SR の条件の前に、`base` と違いが出る config だけで走ります(違いが出ない config では飛ばし、計画の `note:` に理由が出ます)。済んだ出力先に同じコマンドを流せば、足りない分だけが走ります。
 
 | 追加条件 | 走る config | 答える問い |
 |---|---|---|
@@ -327,10 +327,10 @@ sudo ./eval6.sh -n -C configs.list -o ./ev1    # 一覧の on/off 表と、実�
 - アプリ WAF は `app_waf_user_warm`(デバイス書込 / ユーザー挿入)で見ます。`app_waf` は分母の logical に再挿入も入るので、再挿入による増加が見えません。
 - `writes.tsv`:warmup 後の書込の内訳(ユーザー挿入、再挿入、`base` が残すはずだったのに捨てた量)と、`base` との差。`explained_pct` は、再挿入の増加分のうち、`base` 自身も残すと判定していた量(`dropped_GiB`)の割合です。捨てた物はあとでミスして再び書かれることがあり、キャッシュの中身も変わるので、100% にはなりません(超えることもあります)。因果の裏付けは `base_cr16` の実測で示します。
 
-**RU Update と、どの条件が動くか**:既定(`--ruh-update no`)では、SSD に RU Update を一切出しません。RU Update が要る `sr`、`sr_norein`、`prop`、`prop_nocap` は計画から外し(`WARN` に出ます)、`base`、`norein`、`base_end` と追加条件だけを測ります。`--conds` でこれらを名指しすると FAIL です。全条件を測るときだけ `--ruh-update yes` を付けてください。`eval6.sh` は、古い cachebench(FDP を有効にすると `base` でも起動のたびに全ハンドルへ RU Update を出す)を見つけると、始める前に FAIL で止まります。各試験のあとも、ログの `RUH Update: off` を確かめます(`no-ruh-update`)。
+**RU Update と条件の順番**:既定では全条件を測ります。順番は、RU Update を出さない条件(`base`、`norein`、`orig`、`base_cr16`、`base_nobh`)が先、RU Update を出す SR の条件(`sr`、`sr_norein`、`prop`、`prop_nocap`)が後、最後に `base_end` です。`--fdp on` では、ある SSD で SR の条件を始めるのは、その SSD の先の試験がすべて済んでからです。先の試験が 1 つでも失敗していれば SR の条件は始めず、理由を表示して終わります(直して同じコマンドで再開)。順番は SSD ごとで、ほかの SSD の先の試験は待ちません。RU Update を一切出したくないときは `--ruh-update no` を付けます(SR の条件を計画から外します。`--conds` で名指しすると FAIL)。`eval6.sh` は、古い cachebench(FDP を有効にすると `base` でも起動のたびに全ハンドルへ RU Update を出す)を見つけると、始める前に FAIL で止まります。各試験のあとも、ログの `RUH Update: off` を確かめます(`no-ruh-update`)。
 
 ```bash
-sudo ./eval6.sh -n -C configs.list -L ~/cachelib-ru -o ./ev-base --conds base   # base だけ。まず DRY RUN
+sudo ./eval6.sh -n -C configs.list -L ~/cachelib-ru -o ./ev-base --conds base   # base だけ測るとき。まず DRY RUN
 sudo ./eval6.sh    -C configs.list -L ~/cachelib-ru -o ./ev-base --conds base
 ```
 

@@ -119,9 +119,9 @@ sed 's/"navyHitsReinsertionThreshold": 1,//; s/"navySegmentedFifoSegmentRatio": 
 X=("${E[@]:2:${#E[@]}-4}")          # E without -c FILE and --conds LIST
 bash "$HERE/eval6.sh" -n -c "$T/all3.json" -c "$T/none.json" "${X[@]}" --kv yes -o "$T/dryx" > "$T/dryx.log" 2>&1
 got=$(python3 -c 'import json,sys; print(" ".join(r["cfg"]+"/"+r["cond"] for r in json.load(open(sys.argv[1]))["runs"]))' "$(ls "$T"/dryx/plan.json "$T"/dryx/dry-run/plan.json 2>/dev/null | head -1)" 2>/dev/null)
-want=$(for c in base norein sr sr_norein prop prop_nocap base_end; do echo "all3/$c none/$c"; done; echo "all3/orig all3/base_cr16 all3/base_nobh")
-[ "$(tr ' ' '\n' <<< "$got" | sort)" = "$(tr ' ' '\n' <<< "$want" | sort)" ] && [ "${got##* }" = all3/base_nobh ] \
-  && pass "main conditions first, then orig / base_cr16 / base_nobh only where they apply" || fail "extra conditions: got '$got' ($T/dryx.log)"
+want=$(for c in base norein; do echo "all3/$c none/$c"; done; echo "all3/orig all3/base_cr16 all3/base_nobh"; for c in sr sr_norein prop prop_nocap base_end; do echo "all3/$c none/$c"; done)
+[ "$got" = "$(echo $want)" ] \
+  && pass "order: base, norein, orig / base_cr16 / base_nobh where they apply, then the SR conditions (RU Updates), base_end" || fail "extra conditions: got '$got' ($T/dryx.log)"
 
 if [ "$RUN" = 1 ]; then
   echo "== 5. eval6.sh real run on $SHM/check_env.dev (base, sr, prop; ~1-2 min) + eval6_report.py"
