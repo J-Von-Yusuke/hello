@@ -20,7 +20,7 @@ clone → submodule(全履歴)→ パッチ適用 → `contrib/build.sh -j -T`(�
 
 パッチを当てて `cachebench` だけを再ビルドします(数分)。既に当たっていれば何もしません。HEAD が `c5c0d9b` でなければ止まります。
 
-パッチは次の 8 本で、この順に当たります(2b、2c)。
+パッチは次の 10 本で、この順に当たります(2b、2c)。
 
 | パッチ | 内容 |
 |---|---|
@@ -32,6 +32,8 @@ clone → submodule(全履歴)→ パッチ適用 → `contrib/build.sh -j -T`(�
 | `cachelib-v20240621-shutdown-quiesce.patch` | 終了時の固まりの修正。BlockCache は破棄の前に回収スレッドを止める(回収中の再挿入が、先に破棄された allocator を使って永久に待つことがあった) |
 | `cachelib-v20240621-ii-class-capacity.patch` | `ii_per_hint` で、クラス c の再挿入用の配置をクラス c の容量として数える(容量配分の下限と ghost gradient がクラス単位になる) |
 | `cachelib-v20240621-reinsert-dropped.patch` | カウンタ `navy_bc_reinsert_dropped_bytes`。再挿入の方針が残すと判定したのに、書き直す先の空きがなく捨てたバイト数(動作は変えない) |
+| `cachelib-v20240621-navythread-startup.patch` | 起動時にまれに固まる不具合の修正。回収スレッドの FiberManager を、そのスレッド自身が作る(CacheLib 本家の 6bf60dc8、issue 469 と同じ直し方) |
+| `cachelib-v20240621-ruh-update-sr-only.patch` | RU Update を SuperRegion を使うときだけ出す。以前は、FDP を有効にすると base でも起動のたびに全ハンドルへ出していた(RU の大きさを測るため) |
 
 **古い版が入っていても、手で外す必要はありません。** `install.sh` が、次を `git apply -R` で自動的に外してから当て直します。
 
@@ -154,7 +156,7 @@ sudo ./verify.sh -d /dev/nvme1n1 --fdp on --gc-check -L ~/cachelib-ru
 
 ### RU サイズと RU ごとの書込量の確認(`[RUDIAG]`)
 
-- **RU サイズ**: cachebench は起動時に、各ハンドルへ RUH Update をかけて新しい RU にし、その RUAMW(書き込める残り)を読みます。その最小値を RU サイズとし、SR をそれに合わせます(RUNS は名目上の値なので使いません。ログに `FDP: RU size ... from RUAMW of fresh RUs (... RUNS ...)` と出ます)。subRegion は 16〜256MiB で RU を割り切れる大きさ(IO アラインメントの倍数)から選びます。見つからなければ設定の SR のままで、警告が出ます。
+- **RU サイズ**: SR を使うとき、cachebench は起動時に RUH 0 だけへ RUH Update をかけて新しい RU にし、その RUAMW(書き込める残り)を RU サイズとして、SR をそれに合わせます(SR を使わないときは何も出しません)。容量はハンドルでなく RU ごとに決まるので 1 本で足り、各 SR は最初の書込の前に自分のハンドルを更新します(RUNS は名目上の値なので使いません。ログに `FDP: RU size ... from RUAMW of a fresh RU (RUNS ...)` と出ます)。subRegion は 16〜256MiB で RU を割り切れる大きさ(IO アラインメントの倍数)から選びます。見つからなければ設定の SR のままで、警告が出ます。
 - **RU ごとの記録**: RUH Update のたびに、`[RUDIAG] h= upd= before= after= host= unpl= dev=` を `out.log` に記録します。`verify.sh` / `verify_prop.sh` は、これを `ru_diag.tsv` にまとめます。
   - `before_B` / `after_B`: Update 直前 / 直後の RUAMW(RU に書ける残り)。RUAMW は、ホストの書込だけでなく、その RU へのあらゆる書込(GC のコピー、パディング)で減ります。シミュレーションでは -1 です。
   - `host_B`: 前回の Update から今回までに、**CacheLib がそのハンドルで書いたバイト数**。SR 1 個ぶんになるはずです。
@@ -255,7 +257,7 @@ sudo ./verify_prop.sh -d /dev/nvme1n1 --fdp on -c 240GiB -s 300GB -W my_metakv.j
 sudo ./check_env.sh -L ~/cachelib-ru --run   # + /dev/shm 上で eval6.sh を 3 条件(base, sr, prop)実行し、レポートまで作る(1〜2 分、空き 5GiB)
 ```
 
-確認すること:スクリプトが呼ぶコマンド(bash 4 以上、python3 3.6 以上、nvme、systemd-run、sysstat、fio)、全スクリプトの構文と改行コード(Windows から写すと CRLF になり bash が動かない)、CacheLib の木が「v20240621 + `install.sh` の 8 本のパッチ」と一致するか(付録パッチが入っていれば見分けます)、cachebench がそのソースより新しいか、ライブラリが解決できて起動するか、`eval6.sh -n` が通り、sr の再挿入が ii_per_hint になっているか、prop の設定が回収スレッド 4・バッファ 16・ii_per_hint・空き SR 4・LRU・ユーザー logical での停止になっているか。見張り(`eval6.py mon`)が、偽の試験で「最終統計のあとで固まった」「途中で止まった」を見分けて止めるか(root 不要、約 15 秒)。`--run` では、実際に止まる位置が `nvmUserB` であること、ii_per_hint で `navy_bc_insert_wait_rewrite` が 0 であること、sr の再挿入が自分の配置(配置 1)に入ること、`eval6_report.py` の出力ができることも見ます。`--keep` で出力を残します。
+確認すること:スクリプトが呼ぶコマンド(bash 4 以上、python3 3.6 以上、nvme、systemd-run、sysstat、fio)、全スクリプトの構文と改行コード(Windows から写すと CRLF になり bash が動かない)、CacheLib の木が「v20240621 + `install.sh` のパッチ」と一致するか(付録パッチが入っていれば見分けます)、cachebench がそのソースより新しいか、ライブラリが解決できて起動するか、`eval6.sh -n` が通り、sr の再挿入が ii_per_hint になっているか、prop の設定が回収スレッド 4・バッファ 16・ii_per_hint・空き SR 4・LRU・ユーザー logical での停止になっているか。見張り(`eval6.py mon`)が、偽の試験で「最終統計のあとで固まった」「途中で止まった」を見分けて止めるか(root 不要、約 15 秒)。`--run` では、実際に止まる位置が `nvmUserB` であること、ii_per_hint で `navy_bc_insert_wait_rewrite` が 0 であること、sr の再挿入が自分の配置(配置 1)に入ること、`eval6_report.py` の出力ができることも見ます。`--keep` で出力を残します。
 
 ## 3f. 実験前の検証(`preflight.sh`)
 
@@ -325,7 +327,16 @@ sudo ./eval6.sh -n -C configs.list -o ./ev1    # 一覧の on/off 表と、実�
 - アプリ WAF は `app_waf_user_warm`(デバイス書込 / ユーザー挿入)で見ます。`app_waf` は分母の logical に再挿入も入るので、再挿入による増加が見えません。
 - `writes.tsv`:warmup 後の書込の内訳(ユーザー挿入、再挿入、`base` が残すはずだったのに捨てた量)と、`base` との差。`explained_pct` は、再挿入の増加分のうち、`base` 自身も残すと判定していた量(`dropped_GiB`)の割合です。捨てた物はあとでミスして再び書かれることがあり、キャッシュの中身も変わるので、100% にはなりません(超えることもあります)。因果の裏付けは `base_cr16` の実測で示します。
 
-**Region と空き Region(全条件で同じ)**:SR モードは Region を RU の約数(16〜256MiB で設定値に最も近いもの)に書き換え、空きは `--clean-sr` 個の SR です。通常の CacheLib も同じ Region の大きさにします。`navyCleanRegions` は、元の config の値が `--clean-regions`(既定 4)以下ならそのまま、超えていれば 4 にします(たとえば 161 は、空き 21GB とバッファ 322 面の DRAM を使うので採りません)。`navyCleanRegionThreads` も、元の値が `navyCleanRegions + 1` 以下ならそのままです。回収スレッド `navyCleanRegionThreads` は `--clean-threads`(既定 4)で全条件共通です(CacheLib の制約で `navyCleanRegions` は 3 以上に上げます)。バッファは `--bufs`(既定 16)で全条件共通です(下限は `navyCleanRegions × 2`。14 以上で `navy_bc_sr_no_buffer` が 0 になった測定に合わせています)。空き SR は `--clean-sr`(既定 4)です。元の値が小さい config では、通常の CacheLib の空き(Region 数個)が SR モードの空き(SR 1 個)より小さくなります。元の config をなるべく変えないための選択です。RU の大きさは `nvme fdp configs` で読みます(読めなければ `--sr-mb`。`--ru-mb` で上書き)。計画の表示の `note:` に、変えた値が出ます。
+**RU Update と、どの条件が動くか**:既定(`--ruh-update no`)では、SSD に RU Update を一切出しません。RU Update が要る `sr`、`sr_norein`、`prop`、`prop_nocap` は計画から外し(`WARN` に出ます)、`base`、`norein`、`base_end` と追加条件だけを測ります。`--conds` でこれらを名指しすると FAIL です。全条件を測るときだけ `--ruh-update yes` を付けてください。`eval6.sh` は、古い cachebench(FDP を有効にすると `base` でも起動のたびに全ハンドルへ RU Update を出す)を見つけると、始める前に FAIL で止まります。各試験のあとも、ログの `RUH Update: off` を確かめます(`no-ruh-update`)。
+
+```bash
+sudo ./eval6.sh -n -C configs.list -L ~/cachelib-ru -o ./ev-base --conds base   # base だけ。まず DRY RUN
+sudo ./eval6.sh    -C configs.list -L ~/cachelib-ru -o ./ev-base --conds base
+```
+
+RU Update を出せない SSD では、`preflight.sh` の実機での試し書き、`verify.sh`、`verify_prop.sh` を `--fdp on` で使わないでください(SR を使うので RU Update が出ます)。
+
+**Region と空き Region**:SR を使わない条件は、config の `navyRegionSizeMB` をそのまま使います。SR の条件だけは、Region を RU の約数(16〜256MiB で設定値に最も近いもの)に書き換え、空きは `--clean-sr` 個の SR です。設定値が RU の約数でない config では、`base` と SR の条件で Region の大きさ(とバッファの総量)が違い、その差も条件の差に入ります(計画の `note:` に出ます)。`navyCleanRegions` は、元の config の値が `--clean-regions`(既定 4)以下ならそのまま、超えていれば 4 にします(たとえば 161 は、空き 21GB とバッファ 322 面の DRAM を使うので採りません)。`navyCleanRegionThreads` も、元の値が `navyCleanRegions + 1` 以下ならそのままです。回収スレッド `navyCleanRegionThreads` は `--clean-threads`(既定 4)で全条件共通です(CacheLib の制約で `navyCleanRegions` は 3 以上に上げます)。バッファは `--bufs`(既定 16)で全条件共通です(下限は `navyCleanRegions × 2`。14 以上で `navy_bc_sr_no_buffer` が 0 になった測定に合わせています)。空き SR は `--clean-sr`(既定 4)です。元の値が小さい config では、通常の CacheLib の空き(Region 数個)が SR モードの空き(SR 1 個)より小さくなります。元の config をなるべく変えないための選択です。RU の大きさは `nvme fdp configs` で読みます(読めなければ `--sr-mb`。`--ru-mb` で上書き)。計画の表示の `note:` に、変えた値が出ます。
 
 **BigHash**:KV 系の config(generator が `replay` / `binary-replay`。`--kv yes|no` で強制)では、SR 単位の条件(`sr`、`sr_norein`、`prop`、`prop_nocap`)で BigHash を 0 にします。`base` と `norein` は config の `navyBigHashSizePct` のままで、`base_nobh` は 0 にします。KV 系でない config(`block-replay` など)は、どの条件でも変えません。
 

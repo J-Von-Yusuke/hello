@@ -269,7 +269,7 @@ def gen(src, srcdir, cond, dev, a, info):
         c["writeAmpDeviceList"] = [dev["name"]]
     else:
         c.pop("writeAmpDeviceList", None)
-    if info.get("region_mb"):    # the Region the SR mode derives from the RU: in every condition
+    if info.get("region_mb") and cond in SRC:    # SR mode: a divisor of the RU; the others keep the config's Region
         c["navyRegionSizeMB"] = info["region_mb"]
     if "clean_regions" in info:  # the config's, capped (plan)
         c["navyCleanRegions"] = info["clean_regions"]
@@ -317,6 +317,11 @@ def mem_static(c):
     ht = (4 << int(c.get("htBucketPower", 22))) + (4 << int(c.get("chainedItemHtBucketPower", 22)))
     return {"dram": int(c.get("cacheSizeMB", 0)) * MiB, "buffers": bufs * region,
             "parcel": int(c.get("navyParcelMemoryMB", 1024)) * MiB, "hashtable": ht, "misc": GiB}
+
+
+def static_max(src, c, dev, a, conds=("base", "prop")):
+    """mem_static of the condition that needs the most (the Region, so the buffers, differ between base and prop)"""
+    return max((mem_static(gen(src, c["srcdir"], x, dev, a, c)["cache_config"]) for x in conds), key=lambda m: sum(m.values()))
 
 
 def load_list(path, W, X):
@@ -443,7 +448,18 @@ def plan(a):
     cl = list(dict.fromkeys(x for x in cl if x not in EXTRA))
     if "base_end" in cl and "base" not in cl:
         W.append("--conds has base_end without base: the drift check has nothing to compare")
+    # RU Updates (I/O Management Send) go to a real device only in the SR conditions, and only when they are allowed
+    if a.fdp == "on" and a.ruh_update == "no":
+        sr = [x for x in cl if x in SRC]
+        if sr and a.conds:
+            X.append("--conds has %s: they send RU Updates to the device; add --ruh-update yes if it can take them" % ",".join(sr))
+        elif sr:
+            W.append("%s are left out: they send RU Updates to the device (--ruh-update yes runs them)" % ", ".join(sr))
+            cl = [x for x in cl if x not in SRC]
+        if a.calib:
+            a.calib_conds = ",".join([x for x in (CONDS if a.calib_conds == "all" else a.calib_conds.split(",")) if x not in SRC + ("base_end",)] or ["base"])
     a.conds = ",".join([x for x in cl if x != "base_end"] + (["base_end"] if "base_end" in cl else []) + ex)
+    has_sr = any(x in SRC for x in a.conds.split(",") + (a.calib_conds.split(",") if a.calib else []))
 
     # configs -> batches of len(devs): config i of a batch runs on device i
     cfgs, seen, lst = [], {}, None
@@ -519,11 +535,11 @@ def plan(a):
     if a.calib and len(cfgs) % nd:
         W.append("%d configs on %d devices: the last calibration batch runs %d at once (the other devices wait)" % (len(cfgs), nd, len(cfgs) % nd))
 
-    # Region and clean regions: the SR mode takes its Region from the RU (the divisor nearest to the config's), in every
-    # condition. navyCleanRegions stays as in the config unless it is above --clean-regions (4 = 8 in-memory buffers:
+    # Region and clean regions: the SR mode takes its Region from the RU (the divisor nearest to the config's); the
+    # other conditions keep the config's, and without an SR condition the RU size is not even read. navyCleanRegions stays as in the config unless it is above --clean-regions (4 = 8 in-memory buffers:
     # navyCleanRegions x 2 is the lowest buffer count). navyCleanRegionThreads is --clean-threads in every condition;
     # NavyConfig needs threads <= navyCleanRegions + 1, so navyCleanRegions is raised to threads - 1 where it is below
-    ru_b = int(a.ru_mb) * MiB if a.ru_mb else (next((fdp_ru_bytes(d["path"]) for d in devs if d["blk"]), 0) if a.fdp == "on" else 0) or a.sr_mb * MiB
+    ru_b = int(a.ru_mb) * MiB if a.ru_mb else (next((fdp_ru_bytes(d["path"]) for d in devs if d["blk"]), 0) if a.fdp == "on" and has_sr else 0) or a.sr_mb * MiB
     for c, src in cfgs:
         want = int(src["cache_config"].get("navyRegionSizeMB", 16)) * MiB
         ocr = int(src["cache_config"].get("navyCleanRegions", 1))
@@ -536,13 +552,15 @@ def plan(a):
             c["notes"].append("navyCleanRegionThreads %d -> %d (--clean-threads, every condition)" % (oct_, a.clean_threads))
         for x in (x for x in EXTRA if x in a.conds.split(",") and why_skip(c, src, x)):
             c["notes"].append("%s skipped: %s (it would be the same run as base)" % (x, why_skip(c, src, x)))
+        if not has_sr:
+            continue
         rg = ru_divisor(ru_b, max(max(d["lba"] for d in devs), 4096), want)
         if not rg:
-            W.append("%s: RU %s has no divisor in [16, 256] MiB: the Region stays %s" % (c["name"], hum(ru_b), hum(want)))
+            W.append("%s: RU %s has no divisor in [16, 256] MiB: the Region of the SR conditions stays %s" % (c["name"], hum(ru_b), hum(want)))
             continue
         c["region_mb"], c["ru_b"] = rg // MiB, ru_b
         if rg != want:
-            c["notes"].append("Region %s -> %d MiB (a divisor of the RU %s)" % (want // MiB, rg // MiB, hum(ru_b)))
+            c["notes"].append("SR conditions: Region %s -> %d MiB (a divisor of the RU %s); the others keep the config's" % (want // MiB, rg // MiB, hum(ru_b)))
 
     # sizes per config (NVM fits every device it may run on)
     for i, (c, src) in enumerate(cfgs):
@@ -586,7 +604,7 @@ def plan(a):
     # static memory: the parcels of a batch shrink when the batch would not fit
     budget_line = memtotal - reserve
     for b in batches:
-        fixed = sum(sum(v for k, v in mem_static(gen(src, c["srcdir"], "prop", devs[0], a, c)["cache_config"]).items() if k != "parcel")
+        fixed = sum(sum(v for k, v in static_max(src, c, devs[0], a).items() if k != "parcel")
                     + (c["parcel_mb"] * MiB if c["parcel_fixed"] else 0) for c, src in (cfgs[i] for i in b))
         parcels = sum(cfgs[i][0]["parcel_mb"] * MiB for i in b if not cfgs[i][0]["parcel_fixed"])
         room = budget_line - fixed
@@ -661,8 +679,7 @@ def plan(a):
     odev = dict((r["dir"], moved(r["dev"])) for r in O.get("runs", []))
     calib_conds = [x for x in ([x for x in CONDS if x != "base_end"] if a.calib_conds == "all" else a.calib_conds.split(","))]
     for c, src in cfgs:      # main: any nd configs may run at once, each in RAM / devices
-        fx = max(sum(mem_static(gen(src, c["srcdir"], x, devs[0], a, c)["cache_config"]).values())
-                 for x in ["prop"] + [x for x in a.conds.split(",") if x == "base_cr16" and not why_skip(c, src, x)])   # (more buffers)
+        fx = sum(static_max(src, c, devs[0], a, ["base", "prop"] + [x for x in a.conds.split(",") if x == "base_cr16" and not why_skip(c, src, x)]).values())   # (more buffers)
         if fx > budget_line // nd:
             X.append("%s: DRAM cache + buffers + parcel + hash tables = %s > (RAM %s - reserve %s) / %d devices" % (
                 c["name"], hum(fx), hum(memtotal), hum(reserve), nd))
@@ -704,7 +721,7 @@ def plan(a):
             add("main", "q", ci, cond, "main/%s/%s" % (c["name"], cond), stop, warm, tob(a.progress_bytes), None, pins.get(c["name"], ""))
 
     for c, src in cfgs:       # DRAM a process needs for sure: the weight of its share while calibrating, the floor of its limit
-        c["static"] = sum(mem_static(gen(src, c["srcdir"], "prop", devs[0], a, c)["cache_config"]).values())
+        c["static"] = sum(static_max(src, c, devs[0], a).values())
     P = {"out": out, "created": time.strftime("%Y-%m-%d %H:%M:%S"), "args": vars(a), "devices": devs, "ssd": ssds,
          "sets": [cpustr(s) for s in sets], "set_nodes": setnodes, "reserved": cpustr(res), "memtotal": memtotal,
          "mem_reserve": reserve, "configs": [c for c, _ in cfgs], "batches": batches, "pins": pins, "order": [cfgs[ci][0]["name"] for ci in order], "runs": runs, "waves": waves,
@@ -1256,6 +1273,7 @@ def main():
     p.add_argument("--dry-run", action="store_true")
     p.add_argument("--fdp", choices=["on", "off", "sim"], default="on")
     p.add_argument("--conds", default="")
+    p.add_argument("--ruh-update", choices=["yes", "no"], default="no")
     p.add_argument("--extra", default="auto")
     p.add_argument("--calib-conds", default="base,prop")
     p.add_argument("--calib-bytes", default="auto")

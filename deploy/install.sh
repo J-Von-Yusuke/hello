@@ -17,6 +17,8 @@
 #   shutdown-quiesce  BlockCache waits for running reclaims before its allocator goes (a hang at exit)
 #   ii-class-capacity ii_per_hint: the capacity policy counts class c's reinsertion placement as class c
 #   reinsert-dropped  navy_bc_reinsert_dropped_bytes: kept by the reinsertion policy, evicted for lack of a free Region
+#   navythread-startup the loop thread creates its own FiberManager (a rare hang at startup; upstream 6bf60dc8)
+#   ruh-update-sr-only RU Updates only with SuperRegions, none for base; the RU is measured on handle 0 only
 # A tree that has an older version of them (the old ru-stats patch, an earlier build of these
 # files) is brought back with `git apply -R` first: no need to undo anything by hand.
 # The appendix patches (bighash-sr, sfifo) are not installed, but one that is already in the
@@ -28,7 +30,8 @@ set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
 V=cachelib-v20240621
-OURS=("$HERE/$V-ru-stats-ruogc.patch" "$HERE/$V-fix-otsu-replay.patch" "$HERE/$V-proposed-config.patch" "$HERE/$V-reinsert-ii.patch" "$HERE/$V-user-logical.patch" "$HERE/$V-shutdown-quiesce.patch" "$HERE/$V-ii-class-capacity.patch" "$HERE/$V-reinsert-dropped.patch")
+OURS=("$HERE/$V-ru-stats-ruogc.patch" "$HERE/$V-fix-otsu-replay.patch" "$HERE/$V-proposed-config.patch" "$HERE/$V-reinsert-ii.patch" "$HERE/$V-user-logical.patch" "$HERE/$V-shutdown-quiesce.patch" "$HERE/$V-ii-class-capacity.patch" "$HERE/$V-reinsert-dropped.patch" "$HERE/$V-navythread-startup.patch" "$HERE/$V-ruh-update-sr-only.patch")
+SOLO=8   # from this index on: patches that do not touch what the ones before them changed last
 OPT=("$HERE/$V-appendix-bighash-sr.patch" "$HERE/$V-appendix-sfifo.patch")
 LEGACY="$HERE/$V-ru-stats.patch"
 TAG=v20240621
@@ -68,11 +71,15 @@ revert_known() {
 }
 
 # index of the highest of OURS that reverses cleanly (each overlaps the ones before it, so
-# only the top one reverses while a later one is in), or -1
+# only the top one reverses while a later one is in), or -1. The ones from SOLO on do
+# not overlap their predecessors, so they say nothing about them: one of these counts only if all from
+# SOLO - 1 up to it reverse.
 top_applied() {
-  local n
+  local n k
   for ((n = ${#OURS[@]} - 1; n >= 0; n--)); do
-    if rev_ok "${OURS[$n]}"; then echo "$n"; return; fi
+    rev_ok "${OURS[$n]}" || continue
+    for ((k = SOLO - 1; k < n; k++)); do rev_ok "${OURS[$k]}" || break 2; done
+    echo "$n"; return
   done
   echo -1
 }

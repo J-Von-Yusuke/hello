@@ -25,7 +25,8 @@
 # and run again). Before every run its device gets an NVMe Trim (nvme dsm, not blkdiscard), the page cache of
 # its trace files is dropped, and the script waits --settle seconds.
 #
-# conditions (all with FDP on, the same buffers / parcels / DRAM / threads; NVM eviction is Region-unit LRU
+# conditions (all with FDP on, the same buffer count / parcels / DRAM / threads; the Region is the config's, only the SR
+# conditions take the divisor of the RU nearest to it; NVM eviction is Region-unit LRU
 # in every condition but orig: the config's FIFO / segmented FIFO is replaced, so only the unit differs):
 #  main (6 + the drift check; the default):
 #   base        the config, LRU                          norein      base, reinsertion off
@@ -81,6 +82,8 @@
 # options passed to the planner (eval6.py plan)
 #   --warmup 1TiB --stop 15TiB --progress-bytes 50GiB --progress-ops 1000000 --progress-sec 600
 #   --max-hours H (0 = none)  --conds LIST (the main ones)  --calib-conds LIST|all (base,prop)
+#   --ruh-update no|yes (no: no RU Update is ever sent to the devices; sr, sr_norein, prop and prop_nocap need them
+#                     and are left out. yes: run them too)
 #   --extra auto|none|LIST (auto: orig,base_cr16,base_nobh where they apply; none when --conds is given. A LIST is
 #                     filtered in the same way)
 #   --calib-bytes SIZE|auto (auto = 1.25 x NVM: 300GiB for 240GiB; at least 64GiB, at most warmup)  --fdp on|off|sim (on)
@@ -88,7 +91,7 @@
 #   --kv auto|yes|no (auto: generator replay/binary-replay = KV; yes / no: force; for a KV config BigHash is off
 #                     in base_nobh, sr, sr_norein, prop and prop_nocap; base and norein keep the config's)
 #   --sr-mb N (1024; the RU size replaces it with --fdp on)  --clean-sr N (4)
-#   --ru-mb N (RU size for the Region / clean-region sizing; default: nvme fdp configs, else --sr-mb)
+#   --ru-mb N (RU size for the Region of the SR conditions, the others use the config's; default: nvme fdp configs, else --sr-mb)
 #   --order size|list (size: the configs with the most trace bytes first; list: as given)
 #   --clean-regions N (4: navyCleanRegions of the config if it is not above N, else N; raised to --clean-threads - 1)
 #   --clean-threads N (4: navyCleanRegionThreads in every condition, whatever the config says)
@@ -135,7 +138,7 @@ while [ $# -gt 0 ]; do
     --mem-margin) need "$@"; MARGIN="$2"; shift ;;
     --min-devices) need "$@"; MINDEV="$2"; shift ;;
     --fdp) need "$@"; FDP="$2"; PYA+=(--fdp "$2"); shift ;;
-    --warmup|--stop|--progress-bytes|--progress-ops|--progress-sec|--max-hours|--conds|--extra|--calib-conds|--calib-bytes|\
+    --warmup|--stop|--progress-bytes|--progress-ops|--progress-sec|--max-hours|--conds|--ruh-update|--extra|--calib-conds|--calib-bytes|\
     --order|--bufs|--parcel-mb|--kv|--sr-mb|--clean-sr|--ru-mb|--clean-regions|--clean-threads|--byte-axis|--otsu|--cap-policy|--cap-params|--reinsert|--reinsert-placement|\
     --reserve-cores|--cpusets|--mem-reserve) need "$@"; PYA+=("$1" "$2"); shift ;;
     -h|--help) awk 'NR>2 && /^#/{print; next} NR>2{exit}' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
@@ -251,6 +254,8 @@ F=0; W=0
 ok() { echo "  ok    $*"; }; warn() { W=$((W+1)); echo "  WARN  $*"; }; bad() { F=$((F+1)); echo "  FAIL  $*"; }
 [ -x "$CB" ] && ok "cachebench $CB" || bad "cachebench not found: $CB (-L)"
 [ -x "$CB" ] && { grep -aq navySuperRegionSizeMB "$CB" && grep -aq "proposed config expanded" "$CB" && ok "cachebench has the ruogc + proposed-config patches" || bad "cachebench lacks the patches (install.sh --existing)"; }
+# older builds send a RU Update to every handle at each start with FDP on, in every condition
+[ -x "$CB" ] && [ "$FDP" = on ] && { grep -aq "RUH Update: {}" "$CB" && ok "cachebench sends RU Updates only in the SR conditions" || bad "this cachebench sends RU Updates at every start, base included: update and rebuild it (install.sh --existing)"; }
 command -v nvme >/dev/null && ok "nvme-cli $(nvme version 2>/dev/null | head -1 | awk '{print $3}')" || { [ "$FDP" = on ] && bad "nvme-cli missing (Trim, FDP)" || warn "nvme-cli missing"; }
 if [ "$ISO" = auto ]; then
   if command -v systemd-run >/dev/null && [ "$(ps -p 1 -o comm= 2>/dev/null)" = systemd ] && grep -qw cpuset /sys/fs/cgroup/cgroup.controllers 2>/dev/null \
@@ -340,7 +345,8 @@ check_run() { # check_run DIR COND RC -> one line
   [ -n "$wb" ] && [ "$wb" = "$sb" ] && { [ "$r" = PASS ] && r=WARN; s="$s WARMUP=STOP(nothing-measured-after-warmup)"; }
   if [ "$FDP" = on ]; then grep -aq 'io_engine io_uring FDP enabled' "$d/out.log" && s="$s fdp" || { r=FAIL; s="$s FDP-NOT-ACTIVE"; }; fi
   case "$c" in sr*|prop*) grep -aq 'SuperRegion mode' "$d/out.log" && s="$s sr" || { r=FAIL; s="$s SR-NOT-ON"; } ;;
-               *) grep -aq 'SuperRegion mode' "$d/out.log" && { r=FAIL; s="$s SR-ON-IN-REGION-MODE"; } ;; esac
+               *) grep -aq 'SuperRegion mode' "$d/out.log" && { r=FAIL; s="$s SR-ON-IN-REGION-MODE"; }
+                  [ "$FDP" = on ] && { grep -aq 'RUH Update: off' "$d/out.log" && s="$s no-ruh-update" || { r=FAIL; s="$s RUH-UPDATE-NOT-OFF"; }; } ;; esac
   case "$c" in prop) grep -aq "capacity policy 'ghost_gradient' installed" "$d/out.log" && s="$s cap" || { r=FAIL; s="$s CAP-NOT-ON"; } ;; esac
   if [ -b "$(cat "$d/dev" 2>/dev/null)" ]; then   # device WAF needs NAND bytes (FDP statistics MBMW or the vendor log)
     n=$(grep -a 'NVM bytes written (nand)' "$d/bytes.log" 2>/dev/null | tail -1 | grep -o '[0-9.]* GB' | tr -d ' GB')

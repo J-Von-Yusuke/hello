@@ -1,0 +1,128 @@
+diff --git a/cachelib/navy/common/FdpNvme.cpp b/cachelib/navy/common/FdpNvme.cpp
+--- a/cachelib/navy/common/FdpNvme.cpp
++++ b/cachelib/navy/common/FdpNvme.cpp
+@@ -68,29 +68,6 @@
+   fdpInfo_.valid = true;
+   fdpInfo_.numPlacementHandles = maxPIDIdx_ + 1u;
+   readFdpConfig();
+-  // RU size := RUAMW of a fresh RU, not RUNS (nominal only: real RUs can be
+-  // smaller, e.g. bad blocks). The RU a handle references at start may be
+-  // partly written, so every handle first gets a RUH Update; the smallest
+-  // fresh capacity is used so that an SR never overflows its RU.
+-  const uint64_t runs = fdpInfo_.ruSize;
+-  uint64_t mn = 0, mx = 0;
+-  for (uint16_t i = 0; i <= maxPIDIdx_; ++i) {
+-    const int64_t b = ruhUpdate(i) ? ruAvailableBytes(i) : -1;
+-    if (b > 0) {
+-      mn = mn == 0 ? b : std::min<uint64_t>(mn, b);
+-      mx = std::max<uint64_t>(mx, b);
+-    }
+-  }
+-  if (mn > 0) {
+-    fdpInfo_.ruSize = mn;
+-    XLOGF(INFO,
+-          "FDP: RU size {} B from RUAMW of fresh RUs (min over {} handles; max "
+-          "{} B; RUNS {} B)",
+-          mn, maxPIDIdx_ + 1, mx, runs);
+-  } else {
+-    XLOGF(WARN, "FDP: RUAMW of a fresh RU unreadable: RU size = RUNS {} B",
+-          runs);
+-  }
+   XLOGF(INFO,
+         "FDP: {} placement handles, NRG {}, NRUH {}, MAXPIDS {}, RU {} bytes, "
+         "ERUTL {} s",
+@@ -101,6 +78,23 @@
+         placementIDs_[maxPIDIdx_]);
+ }
+ 
++void FdpNvme::probeRuSize() {
++  // RU size := RUAMW of a fresh RU, not RUNS (nominal only: real RUs can be
++  // smaller, e.g. bad blocks). The RU a handle references may be partly
++  // written, so it is switched first. Handle 0 is enough: the capacity belongs
++  // to the RU, not to the handle, and every SR updates its own handle before
++  // its first write.
++  const int64_t b = ruhUpdate(0) ? ruAvailableBytes(0) : -1;
++  if (b > 0) {
++    XLOGF(INFO, "FDP: RU size {} B from RUAMW of a fresh RU (RUNS {} B)", b,
++          fdpInfo_.ruSize);
++    fdpInfo_.ruSize = b;
++  } else {
++    XLOGF(WARN, "FDP: RUAMW of a fresh RU unreadable: RU size = RUNS {} B",
++          fdpInfo_.ruSize);
++  }
++}
++
+ int FdpNvme::nvmeAdmin(uint8_t opcode,
+                        uint32_t nsid,
+                        void* data,
+diff --git a/cachelib/navy/common/FdpNvme.h b/cachelib/navy/common/FdpNvme.h
+--- a/cachelib/navy/common/FdpNvme.h
++++ b/cachelib/navy/common/FdpNvme.h
+@@ -143,6 +143,9 @@
+   // FDP facts read at init (RUH Status + FDP Configurations log page).
+   FdpInfo getFdpInfo() const { return fdpInfo_; }
+ 
++  // Takes the RU size from a fresh RU of handle 0 (sends it one RUH Update).
++  void probeRuSize();
++
+   // I/O Management Send, MO 01h Reclaim Unit Handle Update for the PID of
+   // placement handle `phndl`: its next write goes to an empty RU.
+   bool ruhUpdate(uint16_t phndl);
+diff --git a/cachelib/navy/common/Device.cpp b/cachelib/navy/common/Device.cpp
+--- a/cachelib/navy/common/Device.cpp
++++ b/cachelib/navy/common/Device.cpp
+@@ -319,6 +319,7 @@
+   int allocatePlacementHandle() override;
+   int allocatePlacementHandleLegacy();
+   FdpInfo getFdpInfo() const override;
++  void probeRuSize() override;
+ 
+  protected:
+   bool ruhUpdateImpl(int placeHandle) override;
+@@ -1180,6 +1181,14 @@
+   return Device::getFdpInfo(); // simulated or invalid
+ }
+ 
++void FileDevice::probeRuSize() {
++#ifndef CACHELIB_IOURING_DISABLE
++  for (auto& d : fdpNvmeVec_) {
++    d->probeRuSize();
++  }
++#endif
++}
++
+ int64_t FileDevice::ruAvailableBytes(int placeHandle) {
+ #ifndef CACHELIB_IOURING_DISABLE
+   if (!fdpNvmeVec_.empty() && placeHandle >= 0) {
+diff --git a/cachelib/navy/common/Device.h b/cachelib/navy/common/Device.h
+--- a/cachelib/navy/common/Device.h
++++ b/cachelib/navy/common/Device.h
+@@ -194,6 +194,8 @@
+   // (deallocate) when trimming is enabled; counted either way.
+   void onReclaimUnitFreed(uint64_t offset, uint64_t len);
+   void setTrimEnabled(bool on) { trimEnabled_ = on; }
++  // Measures the RU size of a real FDP device; sends one RUH Update.
++  virtual void probeRuSize() {}
+   // RUH Update on/off. Off: placement handles keep their current RU across
+   // SuperRegions, so separated PIDs alone are not GC-free (device GC shows
+   // up as NAND writes > host writes).
+diff --git a/cachelib/allocator/nvmcache/NavySetup.cpp b/cachelib/allocator/nvmcache/NavySetup.cpp
+--- a/cachelib/allocator/nvmcache/NavySetup.cpp
++++ b/cachelib/allocator/nvmcache/NavySetup.cpp
+@@ -323,7 +323,15 @@
+             sim.numPlacementHandles, sim.ruSize);
+     }
+     device.setTrimEnabled(ru0.trimOnReclaim);
+-    device.setRuhUpdateEnabled(ru0.ruhUpdate);
++    // only the RU-aligned modes may send RUH Updates: with the original
++    // Region-unit eviction none goes to the device, not even at start
++    const bool ruh = ru0.ruhUpdate &&
++                     (ru0.regionsPerSuperRegion > 0 || ru0.bigHashMode != 0);
++    device.setRuhUpdateEnabled(ruh);
++    if (ruh) {
++      device.probeRuSize();
++    }
++    XLOGF(INFO, "RUH Update: {}", ruh ? "on" : "off, none is sent");
+   }
+ }
+ 

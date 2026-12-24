@@ -1,0 +1,19 @@
+diff --git a/cachelib/navy/common/NavyThread.cpp b/cachelib/navy/common/NavyThread.cpp
+--- a/cachelib/navy/common/NavyThread.cpp
++++ b/cachelib/navy/common/NavyThread.cpp
+@@ -29,9 +29,12 @@
+   opts.stackSize =
+       options.stackSize ? options.stackSize : Options::kDefaultStackSize;
+   auto& eb = *th_->getEventBase();
+-  fm_ = &folly::fibers::getFiberManager(eb, opts);
+-
+-  eb.runInEventBaseThreadAndWait([this]() { currentNavyThread_ = this; });
++  // Create the FiberManager on the loop thread. Doing so from here races with
++  // EventBase::applyLoopKeepAlive(), which can then make the loop exit early.
++  eb.runInEventBaseThreadAndWait([&]() {
++    fm_ = &folly::fibers::getFiberManager(eb, opts);
++    currentNavyThread_ = this;
++  });
+ }
+ 
+ NavyThread::~NavyThread() { th_.reset(); }

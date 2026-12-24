@@ -17,7 +17,7 @@ done
 P=0; F=0; W=0
 pass() { P=$((P+1)); echo "  PASS  $*"; }; fail() { F=$((F+1)); echo "  FAIL  $*"; }; warn() { W=$((W+1)); echo "  WARN  $*"; }
 V=cachelib-v20240621
-OURS=(ru-stats-ruogc fix-otsu-replay proposed-config reinsert-ii user-logical shutdown-quiesce ii-class-capacity reinsert-dropped)   # as install.sh, in its order
+OURS=(ru-stats-ruogc fix-otsu-replay proposed-config reinsert-ii user-logical shutdown-quiesce ii-class-capacity reinsert-dropped navythread-startup ruh-update-sr-only)   # as install.sh, in its order
 
 echo "== 1. tools the scripts call"
 for t in bash python3 awk sed grep gzip flock sha1sum readlink timeout dd find xargs tee sort; do
@@ -106,7 +106,7 @@ echo "[byte:FINAL] byte=2" >> "$WD/hung/bytes.log"
 sleep 120 & echo $! > "$WD/hung/pid"; HP=$!
 sleep 120 & echo $! > "$WD/stall/pid"; SP=$!
 ( for i in $(seq 1 12); do echo "[byte:PROGRESS] byte=$i" >> "$WD/ok/bytes.log"; sleep 1; done ) & echo $! > "$WD/ok/pid"
-timeout 90 python3 "$HERE/eval6.py" mon --interval 1 --exit-grace 3 --stall 6 --sys "$WD/sys.csv" "$WD/hung" "$WD/stall" "$WD/ok" > "$WD/mon.log" 2>&1
+timeout 90 python3 "$HERE/eval6.py" mon --interval 1 --min-free 0 --exit-grace 3 --stall 6 --sys "$WD/sys.csv" "$WD/hung" "$WD/stall" "$WD/ok" > "$WD/mon.log" 2>&1
 [ -f "$WD/hung/hung_at_exit" ] && [ -s "$WD/hung/hang_bt.txt" ] && ! kill -0 $HP 2>/dev/null && pass "stuck after FINAL: stacks saved, stopped, marked hung_at_exit" \
   || { fail "stuck after FINAL not handled ($WD/mon.log)"; kill $HP 2>/dev/null; }
 [ -f "$WD/stall/killed" ] && [ -s "$WD/stall/hang_bt.txt" ] && ! kill -0 $SP 2>/dev/null && pass "stalled run: stacks saved, stopped, marked killed" \
