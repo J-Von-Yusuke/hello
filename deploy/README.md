@@ -355,6 +355,7 @@ RU Update を出せない SSD では、`preflight.sh` の実機での試し書�
 
 **資源の分け方と記録**
 - CPU:オンラインの CPU だけを、物理コア単位で 3 等分します(SMT の兄弟を別の試験に分けない)。先頭の 1 コア(`--reserve-cores`)と余りは OS と監視用です。NUMA ノードが分かれていれば、SSD と同じノードの組を割り当てます。
+- CPU の専有(`--exclusive-cpus`、既定は無効):CPU の組は試験どうしを分けるだけで、OS のサービスや他人のプロセスが入ってくることは防ぎません。このオプションを付けると、試験の間だけ、ほかの全プロセス(`system.slice`、`user.slice`、`init.scope` など)を systemd の `AllowedCPUs` で予約 CPU に閉じ込め、試験は `eval6.slice` で動かします。正常終了・エラー・`--kill` で元に戻します。SIGKILL で残ったときは、`--kill` か次の開始(または再起動)で戻ります。予約 CPU は `--reserve-cores` で増やせます。`basic` の段階には効きません。CPU ごとのカーネルスレッドと割り込み、メモリ帯域、L3 は対象外です。全条件で付けるか、全条件で付けないかにそろえてください(済んだ試験と違えば WARN)。確認は `tests/t21.sh`。
 - メモリ:OS 用の予約は `--mem-reserve`(既定は RAM の 1/8、最大 16GiB。RAM 32GiB なら 4GiB)です。state が `rc 137` なら強制終了で、多くはメモリ不足です(`dmesg` で確認し、`--mem-max` を上げるか SSD を減らす)。systemd の scope で `MemoryMax`(上限を超えたらそのプロセスだけが止まる)、`MemorySwapMax=0`、`TasksMax=infinity`(スレッド数の上限を外す)。systemd が無ければ `taskset` だけ(メモリ上限なし、WARN)。
 - 記録:プロセスごとに RSS・ピーク RSS・スレッド数・CPU 時間・cgroup のメモリ・SSD の読み書きバイト(`mon.csv`)、システム全体の空きメモリ・各 CPU 組の使用率(試験ごとの `sys.csv`)、あれば `iostat` と `mpstat`、実行前後の `nvme smart-log`。
 - 安全装置:ログが `--log-cap`(30GiB)を超えた試験、出力先の空きが `--min-free`(20GiB)を下回ったときは止めます。

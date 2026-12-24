@@ -60,6 +60,9 @@
 #   -n, --dry-run      plan, write configs, print commands; nothing touches a device
 #   --yes              do not ask before writing the devices
 #   --isolation M      systemd (cgroup: CPUs + memory) | taskset (CPUs only) | none   (systemd if usable)
+#   --exclusive-cpus   while the runs go, every other process of the machine (services, logins, this script) stays on the
+#                      reserved CPUs (--reserve-cores; needs systemd). Undone at the end, on errors and by --kill;
+#                      after a SIGKILL by --kill or the next start (a reboot clears it too)
 #   --settle SEC       wait after the Trim        (10)
 #   --basic-dir DIR    results of the basic phase (./eval6-basic-HOST); --redo-basic measures again
 #   --fio-seconds N / --fio-size SIZE             (60 / 64G)
@@ -107,7 +110,7 @@ set -uo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"; PY=python3
 export PYTHONDONTWRITEBYTECODE=1          # no root-owned __pycache__ next to the scripts
 CL="$HOME/cachelib-ru"; DEVS="/dev/nvme0n1 /dev/nvme1n1 /dev/nvme2n1"; OUT=""; PHASES=all; DRY=0; YES=0
-ISO=auto; SETTLE=10; BASIC="./eval6-basic-$(hostname -s 2>/dev/null || echo host)"; REDO=0; FIOSEC=60; FIOSIZE=64G
+ISO=auto; EXCL=0; SETTLE=10; BASIC="./eval6-basic-$(hostname -s 2>/dev/null || echo host)"; REDO=0; FIOSEC=60; FIOSIZE=64G
 INTERVAL=10; MPINT=60; KILL=0; LOGCAP=30GiB; MINFREE=20GiB; EXITGRACE=600; STALL=2400; MEMMAX=""; MARGIN=1.2; MINDEV=1; FDP=on; PYA=()
 die() { echo "ERROR: $*" >&2; exit 2; }
 need() { [ $# -ge 2 ] || die "$1 needs a value"; }
@@ -122,6 +125,7 @@ while [ $# -gt 0 ]; do
     -n|--dry-run) DRY=1 ;;
     --yes) YES=1 ;;
     --isolation) need "$@"; ISO="$2"; shift ;;
+    --exclusive-cpus) EXCL=1 ;;
     --settle) need "$@"; SETTLE="$2"; shift ;;
     --basic-dir) need "$@"; BASIC="$2"; shift ;;
     --redo-basic) REDO=1 ;;
@@ -153,9 +157,37 @@ bytes() { $PY -c 'import sys; sys.path.insert(0, sys.argv[1]); import eval6; pri
 LOGCAP_B=$(bytes "$LOGCAP") && MINFREE_B=$(bytes "$MINFREE") || exit 2
 [ -n "$MEMMAX" ] && { MEMMAX=$(bytes "$MEMMAX") || exit 2; }
 [ "$DRY" = 1 ] || [ "$(id -u)" = 0 ] || die "run as root (Trim, FDP, cgroups); -n for a dry run"
+# --exclusive-cpus: the top-level units (system.slice, user.slice, init.scope, ...) get AllowedCPUs = reserved CPUs, the
+# runs go to eval6.slice. EXF keeps the pid of the script and the values to put back.
+EXF=/run/eval6-exclusive
+excl_owner() { local p; p=$(head -1 "$EXF" 2>/dev/null); [ -n "$p" ] && tr '\0' ' ' 2>/dev/null < "/proc/$p/cmdline" | grep -q "eval6.sh" && echo "$p"; }
+excl_off() {
+  [ -f "$EXF" ] || return 0
+  local u v rc=0
+  while IFS='|' read -r u v; do
+    systemctl set-property --runtime "$u" AllowedCPUs="$v" || { rc=1; echo "  WARN  could not put back AllowedCPUs of $u: systemctl set-property --runtime $u AllowedCPUs=$v"; }
+  done < <(sed 1d "$EXF")
+  [ $rc = 0 ] && rm -f "$EXF" && echo "   exclusive CPUs: off, the other processes may use every CPU again"
+}
+excl_on() { # also after a replan (the reserved CPUs may change)
+  [ "$EXCL" = 1 ] || return 0
+  local c u
+  if [ "$DRY" = 1 ]; then echo "   exclusive CPUs: every other process -> CPUs $RES; the runs in eval6.slice"; return 0; fi
+  if [ ! -f "$EXF" ]; then
+    { echo $$; for c in /sys/fs/cgroup/*.slice /sys/fs/cgroup/*.scope; do u=${c##*/}
+        [ -d "$c" ] && [ "$u" != eval6.slice ] && echo "$u|$(systemctl show -p AllowedCPUs --value "$u")"; done; } > "$EXF.new" && mv "$EXF.new" "$EXF"
+  fi
+  while IFS='|' read -r u _; do
+    systemctl set-property --runtime "$u" AllowedCPUs="$RES" || die "cannot confine $u to CPUs $RES"
+    $PY -c 'import sys; sys.path.insert(0, sys.argv[1]); import eval6; sys.exit(not set(eval6.cpulist(open(sys.argv[2]).read().strip())) <= set(eval6.cpulist(sys.argv[3])))' \
+      "$HERE" "/sys/fs/cgroup/$u/cpuset.cpus.effective" "$RES" || die "$u still runs outside CPUs $RES"
+  done < <(sed 1d "$EXF")
+  echo "   exclusive CPUs: $(sed 1d "$EXF" | cut -d'|' -f1 | tr '\n' ' ')-> CPUs $RES"
+}
 OWN=()   # directories whose root-owned files go back to the sudo user at exit
 topnew() { local t; t=$(readlink -m "$1"); while [ ! -e "$t" ] && [ ! -e "$(dirname "$t")" ]; do t=$(dirname "$t"); done; echo "$t"; }
-giveback() { # EXIT: drop our pid file; files made under sudo -> the user who ran sudo (root-owned ones only)
+giveback() { # EXIT: undo --exclusive-cpus; drop our pid file; files made under sudo -> the user who ran sudo (root-owned ones only)
+  [ "$(head -1 "$EXF" 2>/dev/null)" = "$$" ] && excl_off
   [ "$DRY" = 0 ] && [ -n "${REAL:-}" ] && [ "$(head -1 "$REAL/eval6.pid" 2>/dev/null)" = "$$" ] && rm -f "$REAL/eval6.pid"
   [ -n "${SUDO_UID:-}" ] && [ "$(id -u)" = 0 ] || return 0
   local p; for p in "${OWN[@]}"; do [ -e "$p" ] && find "$p" -xdev -uid 0 -exec chown -h "$SUDO_UID:${SUDO_GID:-$SUDO_UID}" {} +; done
@@ -182,9 +214,14 @@ if [ "$KILL" = 1 ]; then   # stop the experiment of -o OUT (run from another ter
       echo "stopping cachebench $q (${d#$REAL/})"; kill -TERM "$q"; echo "stopped by --kill ($(date '+%F %T'))" > "$d/killed"
     fi
   done
+  [ -n "$(excl_owner)" ] || excl_off
   echo "$(date '+%F %T') stopped by --kill" >> "$REAL/stopped.txt"
   OWN=("$REAL"); [ -n "$bd" ] && OWN+=("$bd")
   echo "stopped; the unfinished runs are not done: run the same command again to resume"; exit 0
+fi
+if [ "$DRY" = 0 ] && [ -f "$EXF" ]; then   # left by a script that was SIGKILLed, or another experiment
+  p=$(excl_owner); [ -z "$p" ] || die "another eval6.sh (pid $p) holds the CPUs with --exclusive-cpus"
+  excl_off
 fi
 [ -n "$OUT" ] || OUT="./eval6-$(date +%Y%m%d-%H%M%S)"
 OWN+=("$(topnew "$OUT")" "$(topnew "$BASIC")")
@@ -245,6 +282,7 @@ replan() {
   [ ${#DEVA[@]} -ge "$MINDEV" ] || die "only ${#DEVA[@]} device(s) left (--min-devices $MINDEV): see degraded.txt; fix them and run the same command again to resume"
   echo "== degraded: going on with ${DEVA[*]}"; do_plan
   [ "$PLAN_RC" = 0 ] || die "the plan for the remaining devices failed (see above)"
+  [ ! -f "$EXF" ] || excl_on
 }
 do_plan
 CB="$CL/build-cachelib/cachebench/cachebench"
@@ -267,6 +305,13 @@ case "$ISO" in
   none) warn "isolation: none (runs share all CPUs and memory)" ;;
   *) die "--isolation systemd|taskset|none" ;;
 esac
+if [ "$EXCL" = 1 ]; then
+  if [ "$ISO" != systemd ]; then bad "--exclusive-cpus needs --isolation systemd"
+  elif [ -z "$(pj 'P["reserved"]')" ]; then bad "--exclusive-cpus: no CPU is reserved for the other processes (--reserve-cores 1 or more; --cpusets must leave some)"
+  else ok "exclusive CPUs: every other process stays on CPUs $RES during the runs"; fi
+  x=$(for c in /sys/fs/cgroup/*/; do u=$(basename "$c"); case "$u" in *.slice|*.scope|*.mount) ;; *) grep -qs 'populated 1' "$c/cgroup.events" && echo "$u" ;; esac; done | tr '\n' ' ')
+  [ -z "$x" ] || warn "cgroups outside systemd keep every CPU: $x(e.g. containers with the cgroupfs driver)"
+fi
 for t in iostat mpstat fio; do command -v $t >/dev/null && ok "$t found" || warn "$t missing (sysstat / fio): $( [ $t = fio ] && echo 'the device baseline is skipped' || echo 'its log is skipped; eval6.py samples /proc anyway')"; done
 sw=$(awk 'NR>1' /proc/swaps | wc -l); [ "$sw" = 0 ] && ok "no swap" || warn "swap is on ($sw areas): the scopes get MemorySwapMax=0, other processes may still swap"
 gov=$(cat /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor 2>/dev/null | sort | uniq -c | tr -s ' ' | tr '\n' ';')
@@ -289,6 +334,7 @@ fi
 # resume: a finished run must have been made with the same settings
 while IFS=$'\t' read -r ph wv d dev cpus cfg cond h; do
   [ "$DRY" = 1 ] && continue          # the planner reported it (FAIL)
+  [ -f "$d/done" ] && [ "$([ -f "$d/exclusive_cpus" ] && echo 1 || echo 0)" != "$EXCL" ] && warn "${d#$OUT/} was measured $( [ "$EXCL" = 1 ] && echo without || echo with) --exclusive-cpus: not the same CPU conditions"
   [ -f "$d/done" ] && [ "$(cat "$d/done")" != "$h" ] && die "$d holds results of other settings (done $(cat "$d/done") != $h): use a new -o"
 done < "$OUT/runs.tsv"
 
@@ -322,9 +368,10 @@ trim_settle() { # trim_settle DEV...
 }
 devstate() { [ -b "$1" ] && command -v nvme >/dev/null && { date +%s; nvme smart-log "$1" 2>&1; } > "$2"; }
 launch() { # launch DIR CPUS MEMBYTES UNIT
-  local d=$1 cpus=$2 mem=$3 u=$4
+  local d=$1 cpus=$2 mem=$3 u=$4 sl=""
+  rm -f "$d/exclusive_cpus"; [ "$EXCL" = 1 ] && { sl=--slice=eval6.slice; echo "others on $RES" > "$d/exclusive_cpus"; }
   case "$ISO" in
-    systemd) ( exec systemd-run --scope --quiet --collect --unit="$u" -p AllowedCPUs="$cpus" -p TasksMax=infinity \
+    systemd) ( exec systemd-run --scope --quiet --collect $sl --unit="$u" -p AllowedCPUs="$cpus" -p TasksMax=infinity \
                  ${mem:+-p MemoryMax=$mem -p MemorySwapMax=0} bash "$d/cmd.sh" ) > "$d/out.log" 2>&1 & ;;
     taskset) ( exec taskset -c "$cpus" bash "$d/cmd.sh" ) > "$d/out.log" 2>&1 & ;;
     none)    ( exec bash "$d/cmd.sh" ) > "$d/out.log" 2>&1 & ;;
@@ -556,13 +603,14 @@ phase_loop() { # phase_loop PHASE: the waves of the plan; when a device is dropp
   done
 }
 has basic && basic
+has calib || has main && excl_on     # after basic: fio runs in the cgroup of this script
 if has calib; then
   phase_loop calib
   if [ "$DRY" = 0 ]; then echo "== budget"; $PY "$HERE/eval6.py" budget -o "$OUT" --mem-margin "$MARGIN" | tee "$OUT/budget.txt"; fi
 fi
 if has main; then
   [ "$ISO" = systemd ] || [ "$DRY" = 1 ] || echo "   note: no memory limit without --isolation systemd"
-  run_queue
+  run_queue; [ "$(head -1 "$EXF" 2>/dev/null)" = "$$" ] && excl_off
   if [ "$DRY" = 0 ]; then echo "== summary ($OUT/summary.tsv)"; $PY "$HERE/eval6.py" summary -o "$OUT"
     echo "== report ($OUT/report: final.csv, series.csv, report.html)"; $PY "$HERE/eval6_report.py" "$OUT" -o "$OUT/report" || echo "   WARN report failed (rerun: $HERE/eval6_report.py $OUT)"; fi
 fi
